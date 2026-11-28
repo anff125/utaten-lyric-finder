@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
+import time
+from typing import Any
 import unittest
 from unittest.mock import patch
 import wave
@@ -541,7 +544,9 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
                 stop_event=None,
             ):
                 self._steps += 1
-                if self._steps >= 3 and stop_event is not None:
+                if self._steps >= 2 and stop_event is not None:
+                    stop_event.wait(0.05)
+                if self._steps >= 20 and stop_event is not None:
                     stop_event.set()
                 return np.full(step_frames, 0.25, dtype=np.float32)
 
@@ -637,6 +642,9 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
                 # First call is warmup; second call is real audio chunk inference.
                 self.assertGreaterEqual(len(transcribe_calls), 2)
                 infer_kwargs = transcribe_calls[1]
+                self.assertEqual(infer_kwargs.get("temperature"), 0.0)
+                self.assertEqual(infer_kwargs.get("max_new_tokens"), 64)
+                self.assertTrue(infer_kwargs.get("without_timestamps"))
                 if expected_prompt:
                     self.assertEqual(
                         infer_kwargs.get("initial_prompt"), expected_prompt
@@ -684,7 +692,9 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
                 stop_event=None,
             ):
                 self._steps += 1
-                if self._steps >= 4 and stop_event is not None:
+                if self._steps >= 2 and stop_event is not None:
+                    stop_event.wait(0.05)
+                if self._steps >= 20 and stop_event is not None:
                     stop_event.set()
                 return np.full(step_frames, 0.25, dtype=np.float32)
 
@@ -906,6 +916,289 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
                 asr_worker.resolve_whisper_model_path(str(incomplete_dir))
             self.assertIn("model.bin", str(ctx_local_incomplete.exception))
             self.assertIn("HF_TOKEN", str(ctx_local_incomplete.exception))
+
+
+class TestAsrDecodingAndDecoupling(unittest.TestCase):
+    def test_locked_short_window_decoding_kwargs(self) -> None:
+        self.assertEqual(config.ASR_TEMPERATURE, 0.0)
+        self.assertEqual(config.ASR_MAX_NEW_TOKENS, 64)
+        self.assertTrue(config.ASR_WITHOUT_TIMESTAMPS)
+        self.assertEqual(config.ASR_BEAM_SIZE, 5)
+        self.assertEqual(config.ASR_BEST_OF, 5)
+
+        cuda_kwargs, prompt = asr_worker.build_transcribe_kwargs(
+            {"initial_prompt": "夜空に咲く花火を見上げて"},
+            device_mode="cuda",
+            model_name="turbo",
+        )
+        self.assertEqual(prompt, "夜空に咲く花火を見上げて")
+        self.assertEqual(cuda_kwargs["temperature"], 0.0)
+        self.assertEqual(cuda_kwargs["max_new_tokens"], 64)
+        self.assertTrue(cuda_kwargs["without_timestamps"])
+        self.assertEqual(cuda_kwargs["beam_size"], 5)
+        self.assertEqual(cuda_kwargs["best_of"], 5)
+        self.assertFalse(cuda_kwargs["condition_on_previous_text"])
+
+        cpu_kwargs, _ = asr_worker.build_transcribe_kwargs(
+            {"initial_prompt": "夜空に咲く花火を見上げて"},
+            device_mode="cpu",
+            model_name="turbo",
+        )
+        self.assertEqual(cpu_kwargs["temperature"], 0.0)
+        self.assertEqual(cpu_kwargs["max_new_tokens"], 64)
+        self.assertTrue(cpu_kwargs["without_timestamps"])
+        self.assertEqual(cpu_kwargs["beam_size"], 2)
+        self.assertEqual(cpu_kwargs["best_of"], 2)
+
+        with (
+            patch.object(config, "ASR_TEMPERATURE", None),
+            patch.object(config, "ASR_MAX_NEW_TOKENS", None),
+            patch.object(config, "ASR_WITHOUT_TIMESTAMPS", False),
+        ):
+            custom_kwargs, _ = asr_worker.build_transcribe_kwargs(
+                {}, device_mode="cuda", model_name="large-v3"
+            )
+        self.assertNotIn("temperature", custom_kwargs)
+        self.assertNotIn("max_new_tokens", custom_kwargs)
+        self.assertFalse(custom_kwargs["without_timestamps"])
+
+        with patch.object(config, "ASR_TEMPERATURE", [0.0, 0.2]):
+            tuple_kwargs, _ = asr_worker.build_transcribe_kwargs(
+                {}, device_mode="cuda", model_name="large-v3"
+            )
+        self.assertEqual(tuple_kwargs["temperature"], (0.0, 0.2))
+
+    def test_latest_window_inference_dispatcher_overwrites_stale_windows(
+        self,
+    ) -> None:
+        started_first = threading.Event()
+        release_first = threading.Event()
+        processed_second = threading.Event()
+        handled: list[tuple[str, int]] = []
+
+        def _handler(item: str, dropped: int) -> None:
+            handled.append((item, dropped))
+            if len(handled) == 1:
+                started_first.set()
+                self.assertTrue(release_first.wait(timeout=2.0))
+            else:
+                processed_second.set()
+
+        dispatcher = asr_worker.LatestWindowInferenceDispatcher(
+            _handler, name="test-asr-dispatcher"
+        )
+        dispatcher.start()
+        self.addCleanup(dispatcher.stop)
+
+        self.assertTrue(dispatcher.submit("w1"))
+        self.assertTrue(started_first.wait(timeout=1.0))
+
+        # Submit three newer windows while w1 is still running; only w4 survives.
+        self.assertTrue(dispatcher.submit("w2"))
+        self.assertTrue(dispatcher.submit("w3"))
+        self.assertTrue(dispatcher.submit("w4"))
+
+        release_first.set()
+        self.assertTrue(processed_second.wait(timeout=2.0))
+        dispatcher.stop(timeout=2.0)
+
+        self.assertEqual(handled, [("w1", 0), ("w4", 2)])
+        self.assertEqual(
+            dispatcher.stats(),
+            {"submitted": 4, "processed": 2, "dropped": 2},
+        )
+        self.assertFalse(dispatcher.submit("after_stop"))
+
+        # Verify clear() discards unstarted item without affecting stats.
+        clear_disp = asr_worker.LatestWindowInferenceDispatcher(
+            lambda *_a: None, name="test-clear-dispatcher"
+        )
+        self.assertTrue(clear_disp.submit("pending"))
+        self.assertEqual(clear_disp.clear(), 1)
+        self.assertEqual(clear_disp.clear(), 0)
+        clear_disp.stop(timeout=1.0)
+
+    def test_asr_worker_loop_decouples_capture_vu_and_wav_from_slow_inference(
+        self,
+    ) -> None:
+        class _FakeSegment:
+            def __init__(self, text: str) -> None:
+                self.text = text
+                self.start = 0.0
+                self.end = 2.0
+                self.avg_logprob = -0.20
+                self.no_speech_prob = 0.02
+                self.compression_ratio = 0.90
+
+        infer1_started = threading.Event()
+        release_infer1 = threading.Event()
+        capture_holder: list[Any] = []
+
+        class _ContinuousFakeCapture:
+            def __init__(self, target_sample_rate: int = 16000) -> None:
+                self.steps = 0
+                capture_holder.append(self)
+
+            def is_target_alive(self) -> bool:
+                return not asr_worker._asr_stop_event.is_set()
+
+            def start(self, pid: int) -> bool:
+                return True
+
+            def stop(self) -> None:
+                return None
+
+            def read_audio_step(
+                self,
+                step_frames: int,
+                timeout_ms: int = 1000,
+                on_packet=None,
+                stop_event=None,
+            ):
+                self.steps += 1
+                if on_packet is not None:
+                    on_packet(np.full(512, 0.2, dtype=np.float32))
+                if stop_event is not None and self.steps >= 2:
+                    stop_event.wait(0.005)
+                if self.steps >= 120 and stop_event is not None:
+                    stop_event.set()
+                amp = min(0.8, 0.1 + 0.02 * self.steps)
+                return np.full(step_frames, amp, dtype=np.float32)
+
+        orig_model_size = config.ASR_MODEL_SIZE
+        orig_mode = config.AUDIO_SOURCE_MODE
+        orig_proc_only = config.CAPTURE_SPOTIFY_PROCESS_ONLY
+        orig_asr_enabled = config.ASR_ENABLED
+        orig_wav_enabled = config.ASR_RECORD_WAV_ENABLED
+        orig_rec_dir = config.RECORDINGS_DIR
+        self.addCleanup(setattr, config, "ASR_MODEL_SIZE", orig_model_size)
+        self.addCleanup(setattr, config, "AUDIO_SOURCE_MODE", orig_mode)
+        self.addCleanup(
+            setattr, config, "CAPTURE_SPOTIFY_PROCESS_ONLY", orig_proc_only
+        )
+        self.addCleanup(setattr, config, "ASR_ENABLED", orig_asr_enabled)
+        self.addCleanup(
+            setattr, config, "ASR_RECORD_WAV_ENABLED", orig_wav_enabled
+        )
+        self.addCleanup(setattr, config, "RECORDINGS_DIR", orig_rec_dir)
+        self.addCleanup(asr_worker.set_asr_context_provider, None)
+        self.addCleanup(asr_worker._asr_stop_event.clear)
+        self.addCleanup(asr_worker.close_asr_wav_recording, "test_cleanup")
+
+        audio_events: list[dict] = []
+        events.bus.subscribe("audio_level", audio_events.append)
+        self.addCleanup(
+            events.bus.unsubscribe, "audio_level", audio_events.append
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_dir = tmp / "model"
+            model_dir.mkdir()
+            (model_dir / "model.bin").write_bytes(b"FAKE_CT2_WEIGHTS")
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+            rec_dir = tmp / "recordings"
+
+            config.AUDIO_SOURCE_MODE = "spotify"
+            config.CAPTURE_SPOTIFY_PROCESS_ONLY = True
+            config.ASR_ENABLED = True
+            config.ASR_RECORD_WAV_ENABLED = True
+            config.ASR_MODEL_SIZE = "turbo"
+            config.RECORDINGS_DIR = rec_dir
+            asr_worker.set_asr_context_provider(
+                lambda: {
+                    "initial_prompt": "夜空に咲く花火を見上げて",
+                    "lyrics_corpus": "よぞらにさくはなびをみあげてきみのてをつよくにぎりしめた",
+                    "track_slug": "DecoupleTest",
+                }
+            )
+
+            transcribe_calls = {"n": 0}
+            callback_results: list[tuple[str, dict]] = []
+
+            class _SlowFakeWhisperModel:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.model = type("Inner", (), {"device": "cuda"})()
+
+                def transcribe(self, audio, **kwargs):
+                    transcribe_calls["n"] += 1
+                    idx = transcribe_calls["n"]
+                    if idx == 1:
+                        return ([], None)
+                    if idx == 2:
+                        infer1_started.set()
+                        release_infer1.wait(timeout=3.0)
+                        return ([_FakeSegment("夜空に咲く花火を見上げて")], None)
+                    return ([_FakeSegment("君の手を強く握りしめた")], None)
+
+            def _on_recognized(text: str, meta: dict) -> None:
+                callback_results.append((text, dict(meta)))
+                if len(callback_results) >= 2:
+                    asr_worker._asr_stop_event.set()
+
+            asr_worker._asr_stop_event.clear()
+            asr_worker._asr_listening_active = True
+            asr_worker._asr_callback = None
+
+            with (
+                patch.object(asr_worker, "PROCESS_LOOPBACK_AVAILABLE", True),
+                patch.object(
+                    asr_worker,
+                    "SpotifyProcessAudioCapture",
+                    _ContinuousFakeCapture,
+                ),
+                patch.object(
+                    asr_worker, "find_spotify_process_id", return_value=1234
+                ),
+                patch.object(
+                    asr_worker,
+                    "resolve_whisper_model_path",
+                    return_value=str(model_dir),
+                ),
+                patch.object(
+                    asr_worker, "WhisperModel", _SlowFakeWhisperModel
+                ),
+            ):
+                worker = threading.Thread(
+                    target=asr_worker._asr_worker_loop,
+                    args=(_on_recognized,),
+                    daemon=True,
+                )
+                worker.start()
+
+                self.assertTrue(infer1_started.wait(timeout=3.0))
+
+                # While inference #1 is still blocked, capture must keep advancing steps & emitting VU events.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if (
+                        capture_holder
+                        and capture_holder[0].steps >= 6
+                        and len(audio_events) >= 2
+                    ):
+                        break
+                    time.sleep(0.01)
+
+                steps_while_blocked = (
+                    capture_holder[0].steps if capture_holder else 0
+                )
+                self.assertGreaterEqual(steps_while_blocked, 6)
+                self.assertGreaterEqual(len(audio_events), 2)
+                self.assertEqual(len(callback_results), 0)
+
+                release_infer1.set()
+                worker.join(timeout=5.0)
+                self.assertFalse(worker.is_alive())
+
+            self.assertGreaterEqual(len(callback_results), 2)
+            self.assertEqual(callback_results[0][1]["dropped_windows"], 0)
+            self.assertGreaterEqual(callback_results[1][1]["dropped_windows"], 1)
+
+            wav_files = list(rec_dir.glob("*.wav"))
+            self.assertEqual(len(wav_files), 1)
+            with wave.open(str(wav_files[0]), "rb") as wf:
+                # 6+ steps * 2s * 16000Hz -> uninterrupted WAV recording far exceeding 2 steps.
+                self.assertGreaterEqual(wf.getnframes(), 6 * 32000)
 
 
 if __name__ == "__main__":

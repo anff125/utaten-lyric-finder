@@ -336,6 +336,121 @@ _asr_context_lock = threading.Lock()
 _wav_recorder = AsrWavRecorder()
 
 
+class LatestWindowInferenceDispatcher:
+    """Producer-Consumer single-slot queue that keeps only the freshest audio window."""
+
+    def __init__(
+        self,
+        handler: Callable[[Any, int], None],
+        *,
+        name: str = "asr-inference",
+    ) -> None:
+        self._handler = handler
+        self._name = name
+        self._cond = threading.Condition()
+        self._pending_item: Any | None = None
+        self._has_pending = False
+        self._closed = False
+        self._submitted_count = 0
+        self._processed_count = 0
+        self._dropped_count = 0
+        self._dropped_since_last = 0
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background inference consumer thread if not already running."""
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._closed = False
+            self._thread = threading.Thread(
+                target=self._run,
+                name=self._name,
+                daemon=True,
+            )
+            self._thread.start()
+
+    def submit(self, item: Any) -> bool:
+        """Enqueue item non-blockingly, overwriting any unstarted older window."""
+        with self._cond:
+            if self._closed:
+                return False
+            if self._has_pending:
+                self._dropped_count += 1
+                self._dropped_since_last += 1
+            self._pending_item = item
+            self._has_pending = True
+            self._submitted_count += 1
+            self._cond.notify()
+            return True
+
+    def clear(self) -> int:
+        """Discard any pending unstarted window and return number cleared (0 or 1)."""
+        with self._cond:
+            self._dropped_since_last = 0
+            if not self._has_pending:
+                return 0
+            self._pending_item = None
+            self._has_pending = False
+            return 1
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Close the queue, wake the consumer thread, and wait for clean exit."""
+        with self._cond:
+            self._closed = True
+            self._pending_item = None
+            self._has_pending = False
+            self._dropped_since_last = 0
+            self._cond.notify_all()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._cond:
+            if thread is not None and not thread.is_alive():
+                self._thread = None
+
+    def stats(self) -> dict[str, int]:
+        """Return submitted, processed, and dropped window counters."""
+        with self._cond:
+            return {
+                "submitted": self._submitted_count,
+                "processed": self._processed_count,
+                "dropped": self._dropped_count,
+            }
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._has_pending and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                item = self._pending_item
+                dropped = self._dropped_since_last
+                self._pending_item = None
+                self._has_pending = False
+                self._dropped_since_last = 0
+
+            try:
+                self._handler(item, dropped)
+            except Exception as exc:
+                print(f"⚠️ Whisper 推論執行緒發生未預期錯誤: {exc}")
+            finally:
+                with self._cond:
+                    self._processed_count += 1
+
+
+_active_inference_dispatcher: LatestWindowInferenceDispatcher | None = None
+_active_dispatcher_lock = threading.Lock()
+
+
+def _clear_active_inference_queue() -> None:
+    with _active_dispatcher_lock:
+        dispatcher = _active_inference_dispatcher
+    if dispatcher is not None:
+        dispatcher.clear()
+
+
 def set_asr_context_provider(
     provider: Callable[[], dict[str, Any] | None] | None,
 ) -> None:
@@ -367,6 +482,7 @@ def set_asr_listening(active: bool) -> None:
     global _asr_listening_active
     _asr_listening_active = bool(active)
     if not _asr_listening_active:
+        _clear_active_inference_queue()
         close_asr_wav_recording("paused")
         _emit_silent_audio_level()
 
@@ -376,6 +492,7 @@ def request_asr_stop() -> None:
     global _asr_listening_active
     _asr_listening_active = False
     _asr_stop_event.set()
+    _clear_active_inference_queue()
     close_asr_wav_recording("stopped")
     _emit_silent_audio_level()
 
@@ -623,6 +740,9 @@ def build_transcribe_kwargs(
     condition_prev = bool(
         getattr(config, "ASR_CONDITION_ON_PREVIOUS_TEXT", False)
     )
+    without_timestamps = bool(
+        getattr(config, "ASR_WITHOUT_TIMESTAMPS", True)
+    )
 
     transcribe_kwargs: dict[str, Any] = {
         "language": config.ASR_LANGUAGE,
@@ -630,7 +750,22 @@ def build_transcribe_kwargs(
         "beam_size": max(1, beam_size),
         "best_of": max(1, best_of),
         "condition_on_previous_text": condition_prev,
+        "without_timestamps": without_timestamps,
     }
+    temperature = getattr(config, "ASR_TEMPERATURE", 0.0)
+    if isinstance(temperature, (list, tuple)):
+        temps = tuple(float(v) for v in temperature)
+        if temps:
+            transcribe_kwargs["temperature"] = temps
+    elif temperature is not None:
+        transcribe_kwargs["temperature"] = float(temperature)
+
+    max_new_tokens = getattr(config, "ASR_MAX_NEW_TOKENS", 64)
+    if max_new_tokens is not None:
+        max_tok = int(max_new_tokens)
+        if max_tok > 0:
+            transcribe_kwargs["max_new_tokens"] = max_tok
+
     if initial_prompt:
         transcribe_kwargs["initial_prompt"] = initial_prompt
     return transcribe_kwargs, initial_prompt
@@ -699,7 +834,14 @@ def _asr_worker_loop(
             0.86, 0.98, f"正在執行 Whisper-{loaded_model_size} 暖身推理..."
         ):
             dummy_audio = np.zeros(16000, dtype=np.float32)
-            warmup_segs, _ = model.transcribe(dummy_audio, language="ja")
+            warmup_segs, _ = model.transcribe(
+                dummy_audio,
+                language=config.ASR_LANGUAGE,
+                temperature=0.0,
+                max_new_tokens=16,
+                without_timestamps=True,
+                condition_on_previous_text=False,
+            )
             _ = list(warmup_segs)
 
         _asr_active_device = _resolve_model_device(model)
@@ -880,7 +1022,7 @@ def _asr_worker_loop(
         slug = str(ctx.get("track_slug") or "")
         _wav_recorder.write_step(arr, track_slug=slug, enabled=True)
 
-    def _process_audio_chunk(mono_float32):
+    def _process_audio_chunk(mono_float32, dropped_windows: int = 0):
         nonlocal model, recognition_count, chunk_counter
         global _asr_disabled_logged, _asr_active_device, _asr_fallback_cpu
 
@@ -896,6 +1038,10 @@ def _asr_worker_loop(
             return
 
         _asr_disabled_logged = False
+        if dropped_windows > 0 and config.DEBUG_RECOGNITION:
+            print(
+                f"⏭️ [ASR] 推論繁忙，略過 {dropped_windows} 個舊視窗，直接處理最新音訊"
+            )
 
         audio_data = np.clip(mono_float32, -1.0, 1.0).astype(np.float32)
         if getattr(config, "ASR_VOCAL_BANDPASS_ENABLED", False):
@@ -1025,6 +1171,7 @@ def _asr_worker_loop(
                 "segment_filtered": True,
                 "initial_prompt": initial_prompt,
                 "infer_ms": infer_ms,
+                "dropped_windows": int(dropped_windows),
                 "audio_rms": round(audio_rms, 4),
                 "audio_peak": round(audio_peak, 4),
                 "device_mode": _asr_active_device,
@@ -1153,7 +1300,7 @@ def _asr_worker_loop(
                     )
 
                     if buffered_frames >= block_frames:
-                        _process_audio_chunk(audio_buffer.copy())
+                        _enqueue_audio_chunk(audio_buffer.copy())
 
                 capture.stop()
         finally:
@@ -1252,7 +1399,7 @@ def _asr_worker_loop(
                     )
 
                     if buffered_frames >= block_frames:
-                        _process_audio_chunk(audio_buffer.copy())
+                        _enqueue_audio_chunk(audio_buffer.copy())
             finally:
                 if stream is not None:
                     stream.stop_stream()
@@ -1345,21 +1492,56 @@ def _asr_worker_loop(
                     )
 
                     if buffered_frames >= block_frames:
-                        _process_audio_chunk(audio_buffer.copy())
+                        _enqueue_audio_chunk(audio_buffer.copy())
 
-    while not _asr_stop_event.is_set():
-        mode = config.AUDIO_SOURCE_MODE
-        spotify_only = getattr(config, "CAPTURE_SPOTIFY_PROCESS_ONLY", True)
+    inference_dispatcher = LatestWindowInferenceDispatcher(
+        _process_audio_chunk, name="utaten-asr-inference"
+    )
 
-        if mode == "spotify" and spotify_only and PROCESS_LOOPBACK_AVAILABLE:
-            _run_spotify_process_loop()
-        else:
-            _run_default_loopback_loop()
+    def _enqueue_audio_chunk(audio_chunk: Any) -> None:
+        global _asr_disabled_logged
+        if not _asr_listening_active or _asr_stop_event.is_set():
+            return
+        if not config.ASR_ENABLED:
+            if _wav_recorder.is_recording:
+                close_asr_wav_recording("asr_disabled")
+            inference_dispatcher.clear()
+            if not _asr_disabled_logged:
+                print("ℹ️ ASR 自動捲動已關閉，暫停語音辨識。")
+                _asr_disabled_logged = True
+            return
+        _asr_disabled_logged = False
+        inference_dispatcher.submit(audio_chunk)
 
-        _asr_stop_event.wait(0.5)
+    global _active_inference_dispatcher
+    inference_dispatcher.start()
+    with _active_dispatcher_lock:
+        _active_inference_dispatcher = inference_dispatcher
 
-    close_asr_wav_recording("worker_exit")
-    _asr_started = False
+    try:
+        while not _asr_stop_event.is_set():
+            mode = config.AUDIO_SOURCE_MODE
+            spotify_only = getattr(
+                config, "CAPTURE_SPOTIFY_PROCESS_ONLY", True
+            )
+
+            if (
+                mode == "spotify"
+                and spotify_only
+                and PROCESS_LOOPBACK_AVAILABLE
+            ):
+                _run_spotify_process_loop()
+            else:
+                _run_default_loopback_loop()
+
+            _asr_stop_event.wait(0.5)
+    finally:
+        with _active_dispatcher_lock:
+            if _active_inference_dispatcher is inference_dispatcher:
+                _active_inference_dispatcher = None
+        inference_dispatcher.stop(timeout=5.0)
+        close_asr_wav_recording("worker_exit")
+        _asr_started = False
 
 
 def ensure_asr_worker_started(on_recognized_text):
