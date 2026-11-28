@@ -89,6 +89,8 @@ _BASELINE_PARAM_CASTERS: dict[str, tuple[str, Any]] = {
     "beam_back_slack": ("beam_back_slack", int),
     "beam_buf_chars": ("beam_max_buffer_chars", int),
     "beam_stale_sec": ("beam_buffer_stale_seconds", float),
+    "beam_echo_weight": ("beam_echo_weight", float),
+    "beam_prune_lag": ("beam_prune_max_lag", int),
     "asr_filter": ("asr_segment_filter", _parse_bool),
     "min_logprob": ("asr_min_avg_logprob", float),
     "max_no_speech": ("asr_max_no_speech_prob", float),
@@ -100,6 +102,11 @@ _BASELINE_PARAM_CASTERS: dict[str, tuple[str, Any]] = {
     "pos_tol": ("position_prior_tolerance", float),
     "pos_weight": ("position_prior_weight", float),
     "pos_floor": ("position_prior_floor", float),
+    "pos_overshoot": ("position_prior_overshoot_guard", _parse_bool),
+    "pos_overshoot_tol": ("position_prior_overshoot_tolerance", float),
+    "pos_overshoot_weight": ("position_prior_overshoot_weight", float),
+    "pos_extreme_overshoot": ("position_prior_extreme_overshoot", float),
+    "pos_extreme_bump": ("position_prior_extreme_threshold_bump", float),
     "seek_detect": ("seek_detection_enabled", _parse_bool),
     "seek_rewind_ms": ("seek_rewind_threshold_ms", int),
     "seek_forward_ms": ("seek_forward_threshold_ms", int),
@@ -357,6 +364,12 @@ class BaselineStrategy(ReplayStrategy):
                     "beam_buffer_stale_seconds", matcher_cfg, 6.5
                 )
             ),
+            "beam_echo_weight": float(
+                self._resolve_param("beam_echo_weight", matcher_cfg, 0.45)
+            ),
+            "beam_prune_max_lag": int(
+                self._resolve_param("beam_prune_max_lag", matcher_cfg, -1)
+            ),
             "asr_segment_filter": bool(
                 self._resolve_param("asr_segment_filter", matcher_cfg, False)
             ),
@@ -399,6 +412,31 @@ class BaselineStrategy(ReplayStrategy):
             ),
             "position_prior_floor": float(
                 self._resolve_param("position_prior_floor", matcher_cfg, 0.60)
+            ),
+            "position_prior_overshoot_guard": bool(
+                self._resolve_param(
+                    "position_prior_overshoot_guard", matcher_cfg, False
+                )
+            ),
+            "position_prior_overshoot_tolerance": float(
+                self._resolve_param(
+                    "position_prior_overshoot_tolerance", matcher_cfg, 0.22
+                )
+            ),
+            "position_prior_overshoot_weight": float(
+                self._resolve_param(
+                    "position_prior_overshoot_weight", matcher_cfg, 0.65
+                )
+            ),
+            "position_prior_extreme_overshoot": float(
+                self._resolve_param(
+                    "position_prior_extreme_overshoot", matcher_cfg, 0.35
+                )
+            ),
+            "position_prior_extreme_threshold_bump": float(
+                self._resolve_param(
+                    "position_prior_extreme_threshold_bump", matcher_cfg, 0.12
+                )
             ),
             "seek_detection_enabled": bool(
                 self._resolve_param("seek_detection_enabled", matcher_cfg, False)
@@ -674,6 +712,9 @@ class BeamPosPriorStrategy(BeamAsrOptStrategy):
     _DEFAULT_OVERRIDES = {
         **BeamAsrOptStrategy._DEFAULT_OVERRIDES,
         "position_prior_enabled": True,
+        "position_prior_overshoot_guard": True,
+        "beam_prune_max_lag": 0,
+        "beam_echo_weight": 0.20,
         "seek_detection_enabled": True,
     }
 

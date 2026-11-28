@@ -19,6 +19,7 @@ import eval_matching  # noqa: E402
 from utaten_finder.lyrics.matching import (  # noqa: E402
     LyricsAgent,
     LyricSyncEngine,
+    _BeamHypothesis,
     calculate_similarity_normalized,
     filter_asr_segments,
     has_repetitive_token_loop,
@@ -2135,6 +2136,366 @@ class TestSpotifyPositionPriorAndSeekDetection(unittest.TestCase):
         vclock2.now = 11.0
         strat2.update_playback_progress(offset_trace["events"][1]["playback"])
         self.assertEqual(strat2._engine.get_playback_progress()["estimated_progress_ms"], 100500)
+
+
+class TestMatcherStabilityOvershootAndBeamPruning(unittest.TestCase):
+    @staticmethod
+    def _build_unique_lyrics() -> list[dict]:
+        texts = [
+            "あさやけのほどうをあるきだした",          # 0
+            "しろいいきがそらにきえてゆく",            # 1
+            "とおいでんしゃのおとがきこえた",          # 2
+            "ごごのかふぇでほんをひらいて",            # 3
+            "あめあがりのみちにみずたまり",            # 4
+            "ゆうぐれのこうえんでたちどまる",          # 5
+            "よるがふけてほしがみえてきた",            # 6
+            "ちいさなてがみをぽけっとにいれて",        # 7
+            "あしたのひかりをしんじてあるく",          # 8
+            "いつかまたあえるそのひまで",              # 9
+        ]
+        return [_line(i, t) for i, t in enumerate(texts)]
+
+    def test_non_repeated_overshoot_guard_blocks_extreme_jumps_and_preserves_seq_and_catchup(
+        self,
+    ) -> None:
+        lyrics = self._build_unique_lyrics()
+
+        # 1. Extreme overshoot (lead > 0.35, delta >= 2) on non-repeated line is blocked in beam & line modes,
+        #    while position_prior_overshoot_guard=False allows the jump.
+        for align_mode in ("beam", "line"):
+            for guard_enabled, expected_match in ((False, 7), (True, None)):
+                clock = _FakeClock(0.0)
+                eng = LyricSyncEngine(
+                    clock=clock,
+                    emit_events=False,
+                    alignment_mode=align_mode,
+                    phonological_norm=True,
+                    fuzzy_lookahead_lines=4,
+                    recovery_lookahead_lines=10,
+                    position_prior_enabled=True,
+                    position_prior_overshoot_guard=guard_enabled,
+                )
+                eng.reset_with_lyrics(lyrics, track_meta={"song_id": "sp:ov1"})
+                clock.now = 2.0
+                eng.update_playback_progress(
+                    15000, 240000, song_id="sp:ov1", is_playing=True
+                )
+                self.assertEqual(
+                    eng.process_recognized_text(lyrics[0]["original"])["matched_index"],
+                    0,
+                )
+
+                # Advance time so lookahead reaches L7 (ratio ~0.77), while playback is only 10% (24s/240s)
+                clock.now = 16.0
+                eng.update_playback_progress(
+                    24000, 240000, song_id="sp:ov1", is_playing=True
+                )
+                mp, st = eng.evaluate_recognized_text(lyrics[7]["original"])
+                if expected_match is None:
+                    self.assertIsNone(mp, f"mode={align_mode} should block extreme overshoot")
+                    by_idx = {c["index"]: c for c in st.get("candidates", [])}
+                    self.assertIn(7, by_idx)
+                    self.assertLess(by_idx[7]["position_prior"], 1.0)
+                    self.assertGreater(by_idx[7]["effective_threshold"], 0.85)
+                else:
+                    self.assertIsNotNone(mp)
+                    assert mp is not None
+                    self.assertEqual(mp["matched_index"], expected_match)
+
+        # 2. Moderate overshoot (0.22 < lead <= 0.35, delta >= 2): soft penalty blocks noisy/marginal match
+        #    while clean 1.0 exact match passes (no extreme threshold bump).
+        noisy_l5 = "ゆうぐれのほえんでたちとまる"  # raw_sim ~0.831 > 0.73
+        for ov_guard, expect_noisy in ((False, 5), (True, None)):
+            clock_mod = _FakeClock(0.0)
+            eng_mod = LyricSyncEngine(
+                clock=clock_mod,
+                emit_events=False,
+                alignment_mode="beam",
+                phonological_norm=True,
+                fuzzy_lookahead_lines=6,
+                position_prior_enabled=True,
+                position_prior_overshoot_guard=ov_guard,
+                position_prior_overshoot_weight=1.5,
+            )
+            eng_mod.reset_with_lyrics(lyrics, track_meta={"song_id": "sp:ov_mod"})
+            clock_mod.now = 2.0
+            eng_mod.update_playback_progress(
+                48000, 240000, song_id="sp:ov_mod", is_playing=True
+            )  # pb_ratio = 0.20; L5 center ratio ~0.53 -> lead ~ +0.33 (in (0.22, 0.35])
+            eng_mod.apply_manual_jump(0)
+            eng_mod.process_recognized_text("あ")
+            clock_mod.now = 12.0
+            mp_noisy, st_noisy = eng_mod.evaluate_recognized_text(noisy_l5)
+            cands_5 = [c for c in st_noisy.get("candidates", []) if c["index"] == 5]
+            self.assertTrue(cands_5)
+            if expect_noisy is None:
+                self.assertIsNone(mp_noisy)
+                self.assertGreater(cands_5[0]["raw_sim"], 0.73)
+                self.assertLess(cands_5[0]["position_prior"], 1.0)
+                self.assertLess(cands_5[0]["score"], cands_5[0]["effective_threshold"])
+            else:
+                self.assertIsNotNone(mp_noisy)
+                assert mp_noisy is not None
+                self.assertEqual(mp_noisy["matched_index"], expect_noisy)
+
+        # Exact L5 at same moderate lead still passes under default guard settings
+        clock_mod_ok = _FakeClock(0.0)
+        eng_mod_ok = LyricSyncEngine(
+            clock=clock_mod_ok,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=True,
+            fuzzy_lookahead_lines=6,
+            position_prior_enabled=True,
+            position_prior_overshoot_guard=True,
+        )
+        eng_mod_ok.reset_with_lyrics(lyrics, track_meta={"song_id": "sp:ov_mod_ok"})
+        clock_mod_ok.now = 2.0
+        eng_mod_ok.update_playback_progress(
+            48000, 240000, song_id="sp:ov_mod_ok", is_playing=True
+        )
+        eng_mod_ok.apply_manual_jump(0)
+        eng_mod_ok.process_recognized_text("あ")
+        clock_mod_ok.now = 12.0
+        mp_exact, st_exact = eng_mod_ok.evaluate_recognized_text(lyrics[5]["original"])
+        self.assertIsNotNone(mp_exact)
+        assert mp_exact is not None
+        self.assertEqual(mp_exact["matched_index"], 5)
+        cands_exact_5 = [c for c in st_exact.get("candidates", []) if c["index"] == 5]
+        self.assertTrue(cands_exact_5)
+        self.assertLess(cands_exact_5[0]["position_prior"], 1.0)
+
+        # 3. Sequential +1 advance is NEVER penalized even under extreme lead > 0.35
+        clock_seq = _FakeClock(0.0)
+        eng_seq = LyricSyncEngine(
+            clock=clock_seq,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=True,
+            position_prior_enabled=True,
+            position_prior_overshoot_guard=True,
+        )
+        eng_seq.reset_with_lyrics(lyrics, track_meta={"song_id": "sp:seq"})
+        eng_seq.apply_manual_jump(8)
+        clock_seq.now = 2.0
+        eng_seq.update_playback_progress(
+            24000, 240000, song_id="sp:seq", is_playing=True
+        )  # pb_ratio = 0.10 while L9 ratio ~0.95 (lead +0.85)
+        mp_seq, st_seq = eng_seq.evaluate_recognized_text(lyrics[9]["original"])
+        self.assertIsNotNone(mp_seq)
+        assert mp_seq is not None
+        self.assertEqual(mp_seq["matched_index"], 9)
+        by_idx_seq = {c["index"]: c for c in st_seq.get("candidates", [])}
+        self.assertAlmostEqual(by_idx_seq[9]["position_prior"], 1.0)
+
+        # 4. Catch-up jump behind playback (lead < 0, delta >= 2) is NEVER penalized
+        clock_cu = _FakeClock(0.0)
+        eng_cu = LyricSyncEngine(
+            clock=clock_cu,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=True,
+            fuzzy_lookahead_lines=6,
+            position_prior_enabled=True,
+            position_prior_overshoot_guard=True,
+        )
+        eng_cu.reset_with_lyrics(lyrics, track_meta={"song_id": "sp:cu"})
+        eng_cu.apply_manual_jump(0)
+        clock_cu.now = 2.0
+        eng_cu.update_playback_progress(
+            204000, 240000, song_id="sp:cu", is_playing=True
+        )  # pb_ratio = 0.85 vs L5 (~0.55) -> lead = -0.30
+        eng_cu.process_recognized_text("あ")
+        clock_cu.now = 12.0
+        mp_cu, st_cu = eng_cu.evaluate_recognized_text(lyrics[5]["original"])
+        self.assertIsNotNone(mp_cu)
+        assert mp_cu is not None
+        self.assertEqual(mp_cu["matched_index"], 5)
+        by_idx_cu = {c["index"]: c for c in st_cu.get("candidates", [])}
+        self.assertAlmostEqual(by_idx_cu[5]["position_prior"], 1.0)
+
+        # 5. System Media mode (progress_ms=None, duration_ms=None) stays neutral (prior=1.0)
+        clock_sm = _FakeClock(0.0)
+        eng_sm = LyricSyncEngine(
+            clock=clock_sm,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=True,
+            fuzzy_lookahead_lines=4,
+            recovery_lookahead_lines=10,
+            position_prior_enabled=True,
+            position_prior_overshoot_guard=True,
+        )
+        eng_sm.reset_with_lyrics(lyrics, track_meta={"song_id": "smtc:ov"})
+        eng_sm.apply_manual_jump(0)
+        clock_sm.now = 2.0
+        eng_sm.process_recognized_text("あ")
+        clock_sm.now = 12.0
+        eng_sm.update_playback_progress(None, None, song_id="smtc:ov")
+        mp_sm, st_sm = eng_sm.evaluate_recognized_text(lyrics[7]["original"])
+        self.assertIsNotNone(mp_sm)
+        assert mp_sm is not None
+        self.assertEqual(mp_sm["matched_index"], 7)
+        for cand in st_sm.get("candidates", []):
+            self.assertAlmostEqual(cand["position_prior"], 1.0)
+
+    def test_beam_stale_hypothesis_pruning_on_commit_and_advance(self) -> None:
+        lyrics = self._build_unique_lyrics()[:6]
+
+        # Test pruning cutoffs for beam_prune_max_lag = 0, 1, -1
+        for max_lag, expected_min_line in ((0, 2), (1, 1), (-1, 0)):
+            clock = _FakeClock(0.0)
+            eng = LyricSyncEngine(
+                clock=clock,
+                emit_events=False,
+                alignment_mode="beam",
+                phonological_norm=True,
+                beam_prune_max_lag=max_lag,
+            )
+            eng.reset_with_lyrics(lyrics)
+            tl = eng._timeline
+            eng._current_index = 1
+            eng._beam = [
+                _BeamHypothesis(pos=tl.line_ends[1], score=40.0, last_adv_time=2.0, last_line=1),
+                _BeamHypothesis(pos=tl.line_ends[0], score=35.0, last_adv_time=1.0, last_line=0),
+            ]
+            clock.now = 4.0
+            m2 = eng.process_recognized_text(lyrics[2]["original"])
+            self.assertIsNotNone(m2)
+            assert m2 is not None
+            self.assertEqual(m2["matched_index"], 2)
+            kept_lines = [h.last_line for h in eng._beam]
+            self.assertTrue(
+                all(line >= expected_min_line for line in kept_lines),
+                f"lag={max_lag}, kept={kept_lines}",
+            )
+
+        # Reproduce stale behind-cur high-score hypothesis blocking L4 without pruning vs advancing with pruning
+        for prune_lag, echo_w, expect_l4 in ((-1, 0.45, None), (0, 0.20, 4)):
+            clock = _FakeClock(0.0)
+            eng = LyricSyncEngine(
+                clock=clock,
+                emit_events=False,
+                alignment_mode="beam",
+                phonological_norm=True,
+                beam_prune_max_lag=prune_lag,
+                beam_echo_weight=echo_w,
+            )
+            eng.reset_with_lyrics(lyrics)
+            tl = eng._timeline
+            eng._current_index = 2
+            # Stale L0 hypothesis (score=95.0, last_adv_time=3.5) vs L2 (score=60.0, last_adv_time=2.0)
+            eng._beam = [
+                _BeamHypothesis(pos=tl.line_ends[2], score=60.0, last_adv_time=2.0, last_line=2),
+                _BeamHypothesis(pos=tl.line_ends[0], score=95.0, last_adv_time=3.5, last_line=0),
+            ]
+            clock.now = 4.0
+            m3 = eng.process_recognized_text(lyrics[3]["original"])
+            self.assertIsNotNone(m3)
+            assert m3 is not None
+            self.assertEqual(m3["matched_index"], 3)
+
+            # Next step: ASR has prefix of L4 + L1 echo; without pruning, stale L0->L1 outscores L3->L4
+            clock.now = 6.2
+            m4 = eng.process_recognized_text(
+                lyrics[4]["original"][:5] + lyrics[1]["original"]
+            )
+            if expect_l4 is None:
+                self.assertIsNone(m4)
+            else:
+                self.assertIsNotNone(m4)
+                assert m4 is not None
+                self.assertEqual(m4["matched_index"], expect_l4)
+
+    def test_beam_echo_weight_prevents_old_echo_from_blocking_next_line(self) -> None:
+        long_l0 = "あさやけのほだをあるきだしたまみむめもや"  # 20 normalized chars -> raw=40.0
+        custom_lyrics = [
+            _line(0, long_l0),
+            _line(1, "しろいいきがそらにきえてゆくかきくけこさ"),
+            _line(2, "とおいでんしゃのおとがきこえた"),
+            _line(3, "ごごのかふぇでほんをひらいて"),
+            _line(4, "あめあがりのみちにみずたまり"),
+            _line(5, "ゆうぐれのこうえんでたちどまる"),
+            _line(6, "よるがふけてほしがみえてきた"),
+            _line(7, "ちいさなてがみをぽけっとにいれて"),
+        ]
+        # Echo on L0 (best_echo_raw=40.0) vs L2 start (7 chars, raw=14.0, step_gain=17.5):
+        # echo_w=0.45 -> 40*0.45 = 18.0 > 17.5 (holds L1), whereas echo_w=0.20 -> 40*0.20 = 8.0 < 17.5 (advances to L2).
+        for echo_w, should_advance in ((0.45, False), (0.20, True)):
+            clock = _FakeClock(0.0)
+            eng = LyricSyncEngine(
+                clock=clock,
+                emit_events=False,
+                alignment_mode="beam",
+                phonological_norm=True,
+                beam_echo_weight=echo_w,
+                beam_prune_max_lag=0,
+                beam_back_slack=45,
+                fuzzy_lookahead_lines=2,
+                recovery_lookahead_lines=6,
+            )
+            eng.reset_with_lyrics(custom_lyrics)
+            tl = eng._timeline
+            eng._current_index = 1
+            eng._beam = [
+                _BeamHypothesis(
+                    pos=tl.line_ends[1],
+                    score=150.0,
+                    last_adv_time=2.0,
+                    last_line=1,
+                )
+            ]
+            clock.now = 6.0
+            mp = eng.process_recognized_text("とおいでんしゃの" + long_l0)
+            if should_advance:
+                self.assertIsNotNone(mp, f"echo_w={echo_w} should advance to L2")
+                assert mp is not None
+                self.assertEqual(mp["matched_index"], 2)
+            else:
+                self.assertIsNone(mp, f"echo_w={echo_w} expected echo to hold L1")
+
+    def test_issue22_matcher_config_and_eval_matching_cli_and_legacy_parity(self) -> None:
+        eng = LyricSyncEngine(emit_events=False)
+        cfg = eng.get_matcher_config()
+        self.assertAlmostEqual(cfg["beam_echo_weight"], 0.20)
+        self.assertEqual(cfg["beam_prune_max_lag"], 0)
+        self.assertTrue(cfg["position_prior_overshoot_guard"])
+        self.assertAlmostEqual(cfg["position_prior_overshoot_tolerance"], 0.22)
+        self.assertAlmostEqual(cfg["position_prior_overshoot_weight"], 0.65)
+        self.assertAlmostEqual(cfg["position_prior_extreme_overshoot"], 0.35)
+        self.assertAlmostEqual(cfg["position_prior_extreme_threshold_bump"], 0.12)
+
+        spec = eval_matching.parse_strategy_spec(
+            "beam_pos_prior:beam_echo_weight=0.25,beam_prune_lag=1,"
+            "pos_overshoot=true,pos_overshoot_tol=0.20,pos_overshoot_weight=0.8,"
+            "pos_extreme_overshoot=0.30,pos_extreme_bump=0.15"
+        )
+        self.assertAlmostEqual(spec.params["beam_echo_weight"], 0.25)
+        self.assertEqual(spec.params["beam_prune_max_lag"], 1)
+        self.assertTrue(spec.params["position_prior_overshoot_guard"])
+        self.assertAlmostEqual(spec.params["position_prior_overshoot_tolerance"], 0.20)
+        self.assertAlmostEqual(spec.params["position_prior_overshoot_weight"], 0.8)
+        self.assertAlmostEqual(spec.params["position_prior_extreme_overshoot"], 0.30)
+        self.assertAlmostEqual(spec.params["position_prior_extreme_threshold_bump"], 0.15)
+
+        pos_defaults = eval_matching.STRATEGIES["beam_pos_prior"]._DEFAULT_OVERRIDES
+        self.assertTrue(pos_defaults["position_prior_overshoot_guard"])
+        self.assertEqual(pos_defaults["beam_prune_max_lag"], 0)
+        self.assertAlmostEqual(pos_defaults["beam_echo_weight"], 0.20)
+
+        # Legacy baseline strategy without Issue #22 keys in matcher_config preserves pre-Issue-22 defaults
+        legacy_strat = eval_matching.BaselineStrategy(
+            eval_matching.parse_strategy_spec("baseline")
+        )
+        legacy_strat.reset(
+            self._build_unique_lyrics(),
+            {"matcher_config": {"alignment_mode": "beam", "position_prior_enabled": True}},
+            eval_matching.VirtualClock(0.0),
+        )
+        legacy_cfg = legacy_strat.engine.get_matcher_config()
+        self.assertFalse(legacy_cfg["position_prior_overshoot_guard"])
+        self.assertEqual(legacy_cfg["beam_prune_max_lag"], -1)
+        self.assertAlmostEqual(legacy_cfg["beam_echo_weight"], 0.45)
 
 
 if __name__ == "__main__":

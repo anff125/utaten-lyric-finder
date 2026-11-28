@@ -607,6 +607,8 @@ class LyricSyncEngine:
         beam_back_slack: int = 16,
         beam_max_buffer_chars: int = 32,
         beam_buffer_stale_seconds: float = 6.5,
+        beam_echo_weight: float = 0.20,
+        beam_prune_max_lag: int = 0,
         asr_segment_filter: bool = False,
         asr_min_avg_logprob: float = -0.90,
         asr_max_no_speech_prob: float = 0.60,
@@ -618,6 +620,11 @@ class LyricSyncEngine:
         position_prior_tolerance: float = 0.15,
         position_prior_weight: float = 0.45,
         position_prior_floor: float = 0.60,
+        position_prior_overshoot_guard: bool = True,
+        position_prior_overshoot_tolerance: float = 0.22,
+        position_prior_overshoot_weight: float = 0.65,
+        position_prior_extreme_overshoot: float = 0.35,
+        position_prior_extreme_threshold_bump: float = 0.12,
         seek_detection_enabled: bool = True,
         seek_rewind_threshold_ms: int = 3500,
         seek_forward_threshold_ms: int = 12000,
@@ -687,6 +694,8 @@ class LyricSyncEngine:
         self._beam_back_slack = max(0, int(beam_back_slack))
         self._beam_max_buffer_chars = max(8, int(beam_max_buffer_chars))
         self._beam_buffer_stale_seconds = float(beam_buffer_stale_seconds)
+        self._beam_echo_weight = max(0.0, float(beam_echo_weight))
+        self._beam_prune_max_lag = int(beam_prune_max_lag)
         self._beam: list[_BeamHypothesis] = [
             _BeamHypothesis(pos=0, score=0.0, last_adv_time=None, last_line=-1)
         ]
@@ -702,6 +711,20 @@ class LyricSyncEngine:
         self._position_prior_tolerance = max(0.0, float(position_prior_tolerance))
         self._position_prior_weight = max(0.0, float(position_prior_weight))
         self._position_prior_floor = max(0.0, min(1.0, float(position_prior_floor)))
+        self._position_prior_overshoot_guard = bool(position_prior_overshoot_guard)
+        self._position_prior_overshoot_tolerance = max(
+            0.0, float(position_prior_overshoot_tolerance)
+        )
+        self._position_prior_overshoot_weight = max(
+            0.0, float(position_prior_overshoot_weight)
+        )
+        self._position_prior_extreme_overshoot = max(
+            self._position_prior_overshoot_tolerance,
+            float(position_prior_extreme_overshoot),
+        )
+        self._position_prior_extreme_threshold_bump = max(
+            0.0, float(position_prior_extreme_threshold_bump)
+        )
         self._seek_detection_enabled = bool(seek_detection_enabled)
         self._seek_rewind_threshold_ms = max(500, int(seek_rewind_threshold_ms))
         self._seek_forward_threshold_ms = max(1000, int(seek_forward_threshold_ms))
@@ -798,6 +821,8 @@ class LyricSyncEngine:
             "beam_back_slack": self._beam_back_slack,
             "beam_max_buffer_chars": self._beam_max_buffer_chars,
             "beam_buffer_stale_seconds": self._beam_buffer_stale_seconds,
+            "beam_echo_weight": self._beam_echo_weight,
+            "beam_prune_max_lag": self._beam_prune_max_lag,
             "asr_segment_filter": self._asr_segment_filter,
             "asr_min_avg_logprob": self._asr_min_avg_logprob,
             "asr_max_no_speech_prob": self._asr_max_no_speech_prob,
@@ -809,6 +834,11 @@ class LyricSyncEngine:
             "position_prior_tolerance": self._position_prior_tolerance,
             "position_prior_weight": self._position_prior_weight,
             "position_prior_floor": self._position_prior_floor,
+            "position_prior_overshoot_guard": self._position_prior_overshoot_guard,
+            "position_prior_overshoot_tolerance": self._position_prior_overshoot_tolerance,
+            "position_prior_overshoot_weight": self._position_prior_overshoot_weight,
+            "position_prior_extreme_overshoot": self._position_prior_extreme_overshoot,
+            "position_prior_extreme_threshold_bump": self._position_prior_extreme_threshold_bump,
             "seek_detection_enabled": self._seek_detection_enabled,
             "seek_rewind_threshold_ms": self._seek_rewind_threshold_ms,
             "seek_forward_threshold_ms": self._seek_forward_threshold_ms,
@@ -889,36 +919,81 @@ class LyricSyncEngine:
         """Compute multiplicative soft position prior in [floor, 1.0] from playback ratio."""
         if not self._position_prior_enabled or playback_ratio is None:
             return 1.0
-        if not is_repeated and not seek_active:
-            return 1.0
 
         c_ratio = (
             cand_ratio
             if cand_ratio is not None
             else self._timeline.line_center_ratio(line_idx)
         )
-        drift = abs(c_ratio - playback_ratio)
-        eff_tol = (
-            max(self._position_prior_tolerance, 0.22)
-            if (is_immediate_next and not seek_active)
-            else self._position_prior_tolerance
-        )
-        tie_slope = 0.08 if seek_active else 0.0
-        if drift <= eff_tol:
-            return max(self._position_prior_floor, 1.0 - tie_slope * drift)
+        base_prior = 1.0
+        if is_repeated or seek_active:
+            drift = abs(c_ratio - playback_ratio)
+            eff_tol = (
+                max(self._position_prior_tolerance, 0.22)
+                if (is_immediate_next and not seek_active)
+                else self._position_prior_tolerance
+            )
+            tie_slope = 0.08 if seek_active else 0.0
+            if drift <= eff_tol:
+                base_prior = max(self._position_prior_floor, 1.0 - tie_slope * drift)
+            else:
+                excess = drift - eff_tol
+                base_weight = (
+                    self._position_prior_weight
+                    if is_repeated
+                    else (self._position_prior_weight * 0.35)
+                )
+                if is_repeated and (in_recovery or seek_active or not is_immediate_next):
+                    base_weight = max(base_weight, self._position_prior_weight * 1.2)
+                base_prior = max(
+                    self._position_prior_floor,
+                    1.0 - (tie_slope * eff_tol) - base_weight * excess,
+                )
 
-        excess = drift - eff_tol
-        base_weight = (
-            self._position_prior_weight
-            if is_repeated
-            else (self._position_prior_weight * 0.35)
+        if (
+            self._position_prior_overshoot_guard
+            and not seek_active
+            and not is_immediate_next
+        ):
+            lead = c_ratio - playback_ratio
+            if lead > self._position_prior_overshoot_tolerance:
+                overshoot_prior = max(
+                    self._position_prior_floor,
+                    1.0
+                    - self._position_prior_overshoot_weight
+                    * (lead - self._position_prior_overshoot_tolerance),
+                )
+                base_prior = min(base_prior, overshoot_prior)
+
+        return base_prior
+
+    def _compute_overshoot_threshold_bump_locked(
+        self,
+        line_idx: int,
+        playback_ratio: float | None,
+        *,
+        cand_ratio: float | None = None,
+        is_immediate_next: bool = False,
+        seek_active: bool = False,
+    ) -> float:
+        """Elevate required similarity threshold on extreme forward overshoots."""
+        if (
+            not self._position_prior_enabled
+            or not self._position_prior_overshoot_guard
+            or playback_ratio is None
+            or seek_active
+            or is_immediate_next
+        ):
+            return 0.0
+        c_ratio = (
+            cand_ratio
+            if cand_ratio is not None
+            else self._timeline.line_center_ratio(line_idx)
         )
-        if is_repeated and (in_recovery or seek_active or not is_immediate_next):
-            base_weight = max(base_weight, self._position_prior_weight * 1.2)
-        return max(
-            self._position_prior_floor,
-            1.0 - (tie_slope * eff_tol) - base_weight * excess,
-        )
+        lead = c_ratio - playback_ratio
+        if lead > self._position_prior_extreme_overshoot:
+            return self._position_prior_extreme_threshold_bump
+        return 0.0
 
     def _compute_seek_window_locked(
         self, playback_ratio: float | None, seek_type: str, ref_index: int
@@ -1852,14 +1927,29 @@ class LyricSyncEngine:
                 if self._timeline.total_chars > 0
                 else None
             )
+            is_imm_pair = not seek_active and (
+                i1 == start_index or i2 == start_index
+            )
             prior_factor = self._compute_position_prior_locked(
                 i2,
                 playback_ratio,
                 cand_ratio=cand_ratio,
                 is_repeated=is_repeated,
-                is_immediate_next=(i1 == start_index or i2 == start_index),
+                is_immediate_next=is_imm_pair,
                 in_recovery=False,
                 seek_active=seek_active,
+            )
+            ov_bump = self._compute_overshoot_threshold_bump_locked(
+                i2,
+                playback_ratio,
+                cand_ratio=cand_ratio,
+                is_immediate_next=is_imm_pair,
+                seek_active=seek_active,
+            )
+            pair_req_th = (
+                min(0.98, eff_pair_th + ov_bump)
+                if ov_bump > 0.0
+                else eff_pair_th
             )
             score = raw_score * prior_factor
             if build_trace:
@@ -1882,14 +1972,14 @@ class LyricSyncEngine:
                         "raw_sim": round(raw_score, 4),
                         "position_prior": round(prior_factor, 4),
                         "score": round(score, 4),
-                        "effective_threshold": round(eff_pair_th, 4),
+                        "effective_threshold": round(pair_req_th, 4),
                         "allowed": allowed,
                         "src_end": int(details["src_end"]),
                         "dest_end": de,
                     }
                 )
 
-            if allowed and score >= eff_pair_th and score > best_pair_score:
+            if allowed and score >= pair_req_th and score > best_pair_score:
                 best_pair_score = score
                 prog2 = min(1.0, cov2 / l2)
                 if is_bridge:
@@ -1910,7 +2000,7 @@ class LyricSyncEngine:
                 best_win = (
                     emit_idx,
                     score,
-                    eff_pair_th,
+                    pair_req_th,
                     src_end,
                     dest_prog,
                     details,
@@ -1964,6 +2054,15 @@ class LyricSyncEngine:
         self._pending_scroll_targets.append(locator_index)
         self._pending_highlight_index = next_display_index
         self._current_index = best_index
+        if (
+            self._alignment_mode == "beam"
+            and self._beam_prune_max_lag >= 0
+            and self._beam
+        ):
+            min_keep_line = best_index - self._beam_prune_max_lag
+            pruned_beam = [h for h in self._beam if h.last_line >= min_keep_line]
+            if pruned_beam:
+                self._beam = pruned_beam
         self._last_success_normalized = target_normalized
         self._last_success_match_key = self._match_keys[best_index]
         self._last_success_recognized = match_recognized
@@ -2153,6 +2252,7 @@ class LyricSyncEngine:
             details = self._score_line_detailed(buffer_after_trim, target_key)
             raw_score = float(details["final_score"])
             is_repeated = self._is_repeated_candidate_locked(idx, target_key)
+            is_imm = not seek_active and idx == start_index
             prior_factor = self._compute_position_prior_locked(
                 idx,
                 playback_ratio,
@@ -2167,8 +2267,16 @@ class LyricSyncEngine:
                 phase1_threshold,
                 buffer_after_trim,
                 details,
-                is_immediate_next=(not seek_active and idx == start_index),
+                is_immediate_next=is_imm,
             )
+            ov_bump = self._compute_overshoot_threshold_bump_locked(
+                idx,
+                playback_ratio,
+                is_immediate_next=is_imm,
+                seek_active=seek_active,
+            )
+            if ov_bump > 0.0:
+                eff_threshold = min(0.98, eff_threshold + ov_bump)
             if build_trace:
                 candidates.append(
                     {
@@ -2276,6 +2384,16 @@ class LyricSyncEngine:
                         )
                         else recovery_threshold
                     )
+                    ov_bump = self._compute_overshoot_threshold_bump_locked(
+                        idx,
+                        playback_ratio,
+                        is_immediate_next=False,
+                        seek_active=False,
+                    )
+                    if ov_bump > 0.0:
+                        req_threshold = min(
+                            0.98, max(req_threshold, phase1_threshold) + ov_bump
+                        )
                     if build_trace:
                         candidates.append(
                             {
@@ -2675,15 +2793,29 @@ class LyricSyncEngine:
                     is_repeated = self._is_repeated_candidate_locked(
                         end_line, full_text[g_s:g_e]
                     )
+                    cand_ratio = timeline.char_ratio(0.5 * (g_s + g_e))
+                    is_immediate_next = (
+                        end_line <= first_target_line
+                        and end_line <= max(0, self._current_index + 1)
+                    )
                     prior_factor = self._compute_position_prior_locked(
                         end_line,
                         playback_ratio,
-                        cand_ratio=timeline.char_ratio(0.5 * (g_s + g_e)),
+                        cand_ratio=cand_ratio,
                         is_repeated=is_repeated,
-                        is_immediate_next=(end_line <= first_target_line),
+                        is_immediate_next=is_immediate_next,
                         in_recovery=in_recovery,
                         seek_active=seek_active,
                     )
+                    ov_bump = self._compute_overshoot_threshold_bump_locked(
+                        end_line,
+                        playback_ratio,
+                        cand_ratio=cand_ratio,
+                        is_immediate_next=is_immediate_next,
+                        seek_active=seek_active,
+                    )
+                    if ov_bump > 0.0:
+                        eff_req_sim = min(0.98, eff_req_sim + ov_bump)
                     weighted_sim = peak.local_sim * prior_factor
 
                     if build_trace:
@@ -2738,7 +2870,7 @@ class LyricSyncEngine:
                             )
 
             if best_echo_raw > 0.0:
-                conf_sc = h.score * decay + best_echo_raw * 0.45
+                conf_sc = h.score * decay + best_echo_raw * self._beam_echo_weight
                 next_hyps.append(
                     (
                         conf_sc,
