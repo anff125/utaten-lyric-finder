@@ -147,6 +147,9 @@ Enable **Record match trace (`data/traces/*.jsonl`)** in **⚙️ Settings** whi
 
 # Compare baseline pykakasi normalization, <rt> furigana readings, Issue #3 smart sync, Issue #4 phonological/pair/beam strategies, Issue #5 ASR confidence filtering, and Issue #6 Spotify position prior / seek detection
 .\.venv\Scripts\python.exe scripts\eval_matching.py data\traces\ --strategy baseline --strategy rt_reading --strategy rt_smart_sync --strategy phono_sync --strategy phono_weighted --strategy pair_sync --strategy phono_pair_sync --strategy beam_align --strategy beam_asr_opt --strategy beam_pos_prior --diff
+
+# End-to-end offline ASR + matcher benchmark using recorded 16kHz WAVs paired with data/traces/
+.\.venv\Scripts\python.exe scripts\eval_asr_wav.py data\recordings --exp "l3_t0_1line:model=large-v3,prompt=1line,temp=0.0,max_tokens=64,no_ts=true" --exp "turbo_t0_1line:model=turbo,prompt=1line,temp=0.0,max_tokens=64,no_ts=true" --export-md docs\benchmarks\report.md
 ```
 
 ### Build your own portable release package
@@ -190,6 +193,7 @@ utaten-lyric-finder/
 ├── data/                               # Runtime settings, OAuth tokens, song cache, WebView profile
 ├── scripts/
 │   ├── build_portable.ps1              # Windows portable ZIP build script
+│   ├── eval_asr_wav.py                 # End-to-end 16kHz WAV offline ASR & matching benchmark CLI
 │   └── eval_matching.py                # Offline JSONL match trace replay & benchmark CLI
 ├── tests/                              # Unit test suite (parser, JsApi/EventBus, trace/eval, Phase 3)
 └── src/utaten_finder/

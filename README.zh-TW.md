@@ -149,6 +149,9 @@ pip install -r requirements.txt
 
 # 比較舊版 pykakasi、UtaTen <rt> 振假名、Issue #3 智慧同步、Issue #4 歌唱音韻／Beam 對齊、Issue #5 ASR 信心過濾，以及 Issue #6 Spotify 位置先驗與倒轉偵測策略
 .\.venv\Scripts\python.exe scripts\eval_matching.py data\traces\ --strategy baseline --strategy rt_reading --strategy rt_smart_sync --strategy phono_sync --strategy phono_weighted --strategy pair_sync --strategy phono_pair_sync --strategy beam_align --strategy beam_asr_opt --strategy beam_pos_prior --diff
+
+# 搭配 data/recordings/*.wav 進行端到端離線 Whisper ASR 與比對策略 A/B 基準測試
+.\.venv\Scripts\python.exe scripts\eval_asr_wav.py data\recordings --exp "l3_t0_1line:model=large-v3,prompt=1line,temp=0.0,max_tokens=64,no_ts=true" --exp "turbo_t0_1line:model=turbo,prompt=1line,temp=0.0,max_tokens=64,no_ts=true" --export-md docs\benchmarks\report.md
 ```
 
 ### 自行建立 Release 可攜包
@@ -192,6 +195,7 @@ utaten-lyric-finder/
 ├── data/                               # 執行期設定、Spotify Token、歌曲快取與 WebView 設定檔
 ├── scripts/
 │   ├── build_portable.ps1              # Windows 可攜版 ZIP 打包腳本
+│   ├── eval_asr_wav.py                 # 16kHz WAV 端到端離線 ASR 與比對評測腳本
 │   └── eval_matching.py                # 離線 JSONL 比對 Trace 重播與評測腳本
 ├── tests/                              # 單元測試 (歌詞解析器、JsApi/EventBus、Trace/評測、Phase 3)
 └── src/utaten_finder/

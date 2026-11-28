@@ -164,6 +164,10 @@ class BaselineStrategy(ReplayStrategy):
         self._last_poll_tuple: tuple[Any, Any, bool] | None = None
         self._last_est_ms: int | None = None
 
+    @property
+    def engine(self) -> LyricSyncEngine | None:
+        return self._engine
+
     def _resolve_param(
         self, key: str, matcher_cfg: dict[str, Any], legacy_default: Any
     ) -> Any:
