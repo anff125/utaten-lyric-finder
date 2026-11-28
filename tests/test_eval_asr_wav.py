@@ -341,6 +341,19 @@ class TestPromptAndConfigSpecs(unittest.TestCase):
         )
         self.assertEqual(p_auto_kotoba, "")
 
+        for std_model in ("large-v3", "turbo"):
+            p_auto_std = eval_asr_wav.build_experiment_prompt(
+                engine,
+                lyrics,
+                eval_asr_wav.ExperimentConfig(
+                    label="x",
+                    model=std_model,
+                    prompt_mode="auto",
+                ),
+            )
+            self.assertEqual(p_auto_std, p_1line)
+            self.assertLessEqual(len(p_auto_std), 25)
+
     def test_parse_experiment_spec_and_transcribe_kwargs(self) -> None:
         defaults = eval_asr_wav.ExperimentConfig(label="default")
         exp = eval_asr_wav.parse_experiment_spec(

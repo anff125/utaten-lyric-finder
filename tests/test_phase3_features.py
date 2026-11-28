@@ -424,6 +424,11 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
         self,
     ) -> None:
         self.assertAlmostEqual(config.ASR_MIN_AVG_LOGPROB, -0.90, places=4)
+        self.assertEqual(config.ASR_INITIAL_PROMPT_LINES, 1)
+        self.assertEqual(config.ASR_INITIAL_PROMPT_MAX_CHARS, 25)
+        self.assertTrue(config.ASR_PROMPT_ECHO_FILTER_ENABLED)
+        self.assertEqual(config.ASR_PROMPT_ECHO_MAX_CHARS, 35)
+        self.assertAlmostEqual(config.ASR_PROMPT_ECHO_SIMILARITY, 0.85, places=4)
 
         for distilled_name in (
             "kotoba-tech/kotoba-whisper-v2.0-faster",
@@ -467,6 +472,16 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
                 kwargs.get("initial_prompt"),
                 "雲を抜け風下へ私だけ、だから僕は音楽を辞めた",
             )
+
+        # Long initial_prompt is truncated to ASR_INITIAL_PROMPT_MAX_CHARS (25) by default.
+        long_prompt = "雲を抜け風下へ私だけだから僕は音楽を辞めた花に亡霊の夏が来る"
+        self.assertEqual(
+            asr_worker.build_asr_initial_prompt(
+                {"initial_prompt": long_prompt},
+                model_name="large-v3",
+            ),
+            long_prompt[:25],
+        )
 
         # CPU mode caps beam_size and best_of at 2 while keeping initial_prompt behavior.
         cpu_kwargs, cpu_prompt = asr_worker.build_transcribe_kwargs(
@@ -635,6 +650,142 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
                 self.assertEqual(rec_text, "雲を抜け風下へ私だけ")
                 self.assertEqual(rec_meta["initial_prompt"], expected_prompt)
                 self.assertEqual(rec_meta["model"], model_id)
+
+    def test_asr_worker_loop_filters_overlength_prompt_echo_segment(
+        self,
+    ) -> None:
+        class _FakeSegment:
+            def __init__(self, text: str) -> None:
+                self.text = text
+                self.start = 0.0
+                self.end = 3.5
+                self.avg_logprob = -0.14
+                self.no_speech_prob = 0.04
+                self.compression_ratio = 1.05
+
+        class _FakeCapture:
+            def __init__(self, target_sample_rate: int = 16000) -> None:
+                self._steps = 0
+
+            def is_target_alive(self) -> bool:
+                return not asr_worker._asr_stop_event.is_set()
+
+            def start(self, pid: int) -> bool:
+                return True
+
+            def stop(self) -> None:
+                return None
+
+            def read_audio_step(
+                self,
+                step_frames: int,
+                timeout_ms: int = 1000,
+                on_packet=None,
+                stop_event=None,
+            ):
+                self._steps += 1
+                if self._steps >= 4 and stop_event is not None:
+                    stop_event.set()
+                return np.full(step_frames, 0.25, dtype=np.float32)
+
+        orig_model_size = config.ASR_MODEL_SIZE
+        orig_mode = config.AUDIO_SOURCE_MODE
+        orig_proc_only = config.CAPTURE_SPOTIFY_PROCESS_ONLY
+        orig_asr_enabled = config.ASR_ENABLED
+        orig_wav_enabled = config.ASR_RECORD_WAV_ENABLED
+        orig_max_chars = config.ASR_INITIAL_PROMPT_MAX_CHARS
+        orig_trace = config.MATCH_TRACE_ENABLED
+        self.addCleanup(setattr, config, "ASR_MODEL_SIZE", orig_model_size)
+        self.addCleanup(setattr, config, "AUDIO_SOURCE_MODE", orig_mode)
+        self.addCleanup(
+            setattr, config, "CAPTURE_SPOTIFY_PROCESS_ONLY", orig_proc_only
+        )
+        self.addCleanup(setattr, config, "ASR_ENABLED", orig_asr_enabled)
+        self.addCleanup(
+            setattr, config, "ASR_RECORD_WAV_ENABLED", orig_wav_enabled
+        )
+        self.addCleanup(
+            setattr, config, "ASR_INITIAL_PROMPT_MAX_CHARS", orig_max_chars
+        )
+        self.addCleanup(setattr, config, "MATCH_TRACE_ENABLED", orig_trace)
+        self.addCleanup(asr_worker.set_asr_context_provider, None)
+        self.addCleanup(asr_worker._asr_stop_event.clear)
+
+        config.AUDIO_SOURCE_MODE = "spotify"
+        config.CAPTURE_SPOTIFY_PROCESS_ONLY = True
+        config.ASR_ENABLED = True
+        config.ASR_RECORD_WAV_ENABLED = False
+        config.ASR_MODEL_SIZE = "large-v3"
+        config.ASR_INITIAL_PROMPT_MAX_CHARS = 80
+        config.MATCH_TRACE_ENABLED = True
+
+        echo_prompt = (
+            "どこにいるの、いまもどこかで、あの日の声が聞こえる、ふたりで歩いた帰り道"
+        )
+        asr_worker.set_asr_context_provider(
+            lambda: {
+                "initial_prompt": echo_prompt,
+                "initial_prompt_lines": [
+                    "どこにいるの",
+                    "いまもどこかで",
+                    "あの日の声が聞こえる",
+                    "ふたりで歩いた帰り道",
+                ],
+                "lyrics_corpus": echo_prompt,
+                "track_slug": "EchoWorkerTest",
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = Path(tmpdir)
+            (model_dir / "model.bin").write_bytes(b"FAKE_CT2_WEIGHTS")
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+
+            calls = {"n": 0}
+            callback_results: list[tuple[str, dict]] = []
+
+            class _FakeWhisperModel:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.model = type("Inner", (), {"device": "cuda"})()
+
+                def transcribe(self, audio, **kwargs):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return ([], None)
+                    return ([_FakeSegment(echo_prompt)], None)
+
+            def _on_recognized(text: str, meta: dict) -> None:
+                callback_results.append((text, dict(meta)))
+                asr_worker._asr_stop_event.set()
+
+            asr_worker._asr_stop_event.clear()
+            asr_worker._asr_listening_active = True
+            asr_worker._asr_callback = None
+
+            with (
+                patch.object(asr_worker, "PROCESS_LOOPBACK_AVAILABLE", True),
+                patch.object(
+                    asr_worker, "SpotifyProcessAudioCapture", _FakeCapture
+                ),
+                patch.object(
+                    asr_worker, "find_spotify_process_id", return_value=1234
+                ),
+                patch.object(
+                    asr_worker,
+                    "resolve_whisper_model_path",
+                    return_value=str(model_dir),
+                ),
+                patch.object(asr_worker, "WhisperModel", _FakeWhisperModel),
+            ):
+                asr_worker._asr_worker_loop(_on_recognized)
+
+            self.assertEqual(len(callback_results), 1)
+            rec_text, rec_meta = callback_results[0]
+            self.assertEqual(rec_text, "")
+            self.assertEqual(
+                rec_meta["filtered_segments"][0]["reason"],
+                "prompt_echo_overlength",
+            )
 
     def test_whisper_cache_completeness_verification_and_repair_fallback(
         self,

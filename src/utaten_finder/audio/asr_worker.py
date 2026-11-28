@@ -600,7 +600,7 @@ def build_asr_initial_prompt(
         return ""
     raw_prompt = str(asr_ctx.get("initial_prompt") or "").strip()
     max_prompt_chars = int(
-        getattr(config, "ASR_INITIAL_PROMPT_MAX_CHARS", 120)
+        getattr(config, "ASR_INITIAL_PROMPT_MAX_CHARS", 25)
     )
     if raw_prompt and max_prompt_chars > 0:
         return raw_prompt[:max_prompt_chars]
@@ -980,6 +980,7 @@ def _asr_worker_loop(
                 if s["compression_ratio"] is not None
             ]
 
+            raw_prompt_lines = asr_ctx.get("initial_prompt_lines")
             filter_result = filter_asr_segments(
                 segment_details,
                 lyrics_corpus=str(asr_ctx.get("lyrics_corpus") or ""),
@@ -991,6 +992,24 @@ def _asr_worker_loop(
                 ),
                 max_compression_ratio=float(
                     getattr(config, "ASR_MAX_COMPRESSION_RATIO", 1.35)
+                ),
+                initial_prompt=initial_prompt,
+                prompt_lines=(
+                    raw_prompt_lines
+                    if (initial_prompt and isinstance(raw_prompt_lines, list))
+                    else None
+                ),
+                filter_prompt_echo=bool(
+                    getattr(config, "ASR_PROMPT_ECHO_FILTER_ENABLED", True)
+                ),
+                prompt_echo_max_chars=int(
+                    getattr(config, "ASR_PROMPT_ECHO_MAX_CHARS", 35)
+                ),
+                prompt_echo_similarity=float(
+                    getattr(config, "ASR_PROMPT_ECHO_SIMILARITY", 0.85)
+                ),
+                prompt_echo_min_clauses=int(
+                    getattr(config, "ASR_PROMPT_ECHO_MIN_CLAUSES", 2)
                 ),
             )
             raw_text_before_filter = filter_result["raw_text_before_filter"]

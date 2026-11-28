@@ -22,6 +22,7 @@ from utaten_finder.lyrics.matching import (  # noqa: E402
     calculate_similarity_normalized,
     filter_asr_segments,
     has_repetitive_token_loop,
+    is_prompt_echo_hallucination,
     normalize_match_text,
     normalize_to_hiragana,
     score_similarity_detailed,
@@ -1018,6 +1019,15 @@ class TestAsrSegmentFilterAndInitialPrompt(unittest.TestCase):
             track_meta={"artist_name": "ヨルシカ", "song_name": "テスト曲"},
         )
 
+        # Default upcoming prompt is converged to 1 line <= 25 chars.
+        default_prompt = eng.get_upcoming_prompt()
+        self.assertEqual(default_prompt, "雲を抜け風下へ私だけ")
+        self.assertNotIn("、", default_prompt)
+        self.assertLessEqual(len(default_prompt), 25)
+        default_ctx = eng.get_asr_context()
+        self.assertEqual(default_ctx["initial_prompt"], "雲を抜け風下へ私だけ")
+        self.assertEqual(default_ctx["initial_prompt_lines"], ["雲を抜け風下へ私だけ"])
+
         prompt_start = eng.get_upcoming_prompt(max_lines=3, max_chars=120)
         self.assertEqual(
             prompt_start,
@@ -1029,11 +1039,22 @@ class TestAsrSegmentFilterAndInitialPrompt(unittest.TestCase):
             "雲を抜け風下へ私だけ、だから僕は音楽を辞めた",
         )
 
+        # Long single line is truncated to <= 25 chars by default.
+        long_line_eng = LyricSyncEngine(emit_events=False)
+        long_line_eng.reset_with_lyrics(
+            [_line(0, "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ")]
+        )
+        self.assertEqual(len(long_line_eng.get_upcoming_prompt()), 25)
+
         eng.apply_manual_jump(2)
         ctx = eng.get_asr_context(max_lines=4, max_chars=120)
         self.assertEqual(
             ctx["initial_prompt"],
             "春泥棒が風を運ぶ、最後の行のメロディ",
+        )
+        self.assertEqual(
+            ctx["initial_prompt_lines"],
+            ["春泥棒が風を運ぶ", "最後の行のメロディ"],
         )
         self.assertEqual(ctx["track_slug"], "ヨルシカ_テスト曲")
         self.assertEqual(ctx["current_index"], 2)
@@ -1041,6 +1062,206 @@ class TestAsrSegmentFilterAndInitialPrompt(unittest.TestCase):
 
         eng.apply_manual_jump(4)
         self.assertEqual(eng.get_upcoming_prompt(), "")
+
+    def test_prompt_echo_and_speech_rate_hallucination_guard(self) -> None:
+        # 1. Multi-line prompt echo in a single segment & split across multiple segments.
+        prompt_4 = "雲を抜け風下へ私だけ、だから僕は音楽を辞めた、花に亡霊の夏が来る、春泥棒が風を運ぶ"
+        prompt_4_lines = [
+            "雲を抜け風下へ私だけ",
+            "だから僕は音楽を辞めた",
+            "花に亡霊の夏が来る",
+            "春泥棒が風を運ぶ",
+        ]
+        is_echo_single, reason_single = is_prompt_echo_hallucination(
+            "雲を抜け風下へ私だけ、だから僕は音楽を辞めた",
+            prompt_4,
+            prompt_lines=prompt_4_lines,
+        )
+        self.assertTrue(is_echo_single)
+        self.assertEqual(reason_single, "prompt_echo_multiline")
+
+        split_res = filter_asr_segments(
+            [
+                {"text": "雲を抜け風下へ私だけ、", "avg_logprob": -0.15, "no_speech_prob": 0.05, "compression_ratio": 0.9},
+                {"text": "だから僕は音楽を辞めた", "avg_logprob": -0.18, "no_speech_prob": 0.06, "compression_ratio": 0.9},
+            ],
+            initial_prompt=prompt_4,
+            prompt_lines=prompt_4_lines,
+        )
+        self.assertEqual(split_res["text"], "")
+        self.assertEqual(len(split_res["filtered_segments"]), 2)
+        self.assertTrue(
+            all(
+                seg.get("reason") == "prompt_echo_multiline"
+                for seg in split_res["filtered_segments"]
+            )
+        )
+
+        # 2. Over-length prompt echo (> 35 chars, sim >= 0.85, e.g. JANE DOE 73-char echo).
+        jane_prompt = (
+            "どこにいるの、いまもどこかで、あの日の声が聞こえる、ふたりで歩いた帰り道、もう戻れないのかな"
+        )
+        jane_echo = (
+            "どこにいるの、いまもどこかで、あの日の声が聞こえる、ふたりで歩いた帰り道"
+        )
+        self.assertGreater(len(jane_echo), 35)
+        over_res = filter_asr_segments(
+            [
+                {
+                    "text": jane_echo,
+                    "avg_logprob": -0.13,
+                    "no_speech_prob": 0.05,
+                    "compression_ratio": 1.05,
+                }
+            ],
+            initial_prompt=jane_prompt,
+        )
+        self.assertEqual(over_res["text"], "")
+        self.assertEqual(
+            over_res["filtered_segments"][0]["reason"],
+            "prompt_echo_overlength",
+        )
+
+        # 3. Single-line prompt containing a comma '、' when sung genuinely must NOT be dropped.
+        comma_line = "せっかくだからそうね、肩でも揉んでダーリン"
+        comma_corpus = f"{comma_line}\nせつかくだからそうねかたでももんでだーりん"
+        comma_res_with_lines = filter_asr_segments(
+            [
+                {
+                    "text": comma_line,
+                    "avg_logprob": -0.22,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 0.95,
+                }
+            ],
+            lyrics_corpus=comma_corpus,
+            initial_prompt=comma_line,
+            prompt_lines=[comma_line],
+        )
+        self.assertEqual(comma_res_with_lines["text"], comma_line)
+        self.assertEqual(comma_res_with_lines["filtered_segments"], [])
+
+        comma_res_legacy = filter_asr_segments(
+            [
+                {
+                    "text": comma_line,
+                    "avg_logprob": -0.22,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 0.95,
+                }
+            ],
+            lyrics_corpus=comma_corpus,
+            initial_prompt=comma_line,
+        )
+        self.assertEqual(comma_res_legacy["text"], comma_line)
+        self.assertEqual(comma_res_legacy["filtered_segments"], [])
+
+        # 4. Normal 1-line singing matching 1-line initial_prompt (<= 25 chars) must NOT be dropped.
+        short_prompt = "雲を抜け風下へ私だけ"
+        normal_res = filter_asr_segments(
+            [
+                {
+                    "text": "雲を抜け風下へ私だけ",
+                    "avg_logprob": -0.20,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 0.88,
+                }
+            ],
+            lyrics_corpus="雲を抜け風下へ私だけ",
+            initial_prompt=short_prompt,
+            prompt_lines=[short_prompt],
+        )
+        self.assertEqual(normal_res["text"], "雲を抜け風下へ私だけ")
+        self.assertEqual(normal_res["filtered_segments"], [])
+
+        # 5. Trace replay via eval_matching filters a 4-line prompt-echo step & blocks +4 jump.
+        replay_lyrics = [
+            _line(0, "はじまりのうた"),
+            _line(1, "あしたのそら"),
+            _line(2, "みどりのかぜ"),
+            _line(3, "しろいくもが"),
+            _line(4, "ながれてゆく"),
+            _line(5, "おわりのメロディ"),
+        ]
+        echo_step_prompt = "あしたのそら、みどりのかぜ、しろいくもが、ながれてゆく"
+        echo_trace = {
+            "path": "synthetic_prompt_echo_jump.jsonl",
+            "session_start": {
+                "type": "session_start",
+                "schema_version": 1,
+                "track": {"song_name": "EchoTest", "artist_name": "Tester"},
+                "asr_config": {"block_seconds": 4.0, "step_seconds": 2.0},
+                "matcher_config": {"alignment_mode": "beam", "phonological_norm": True},
+                "initial_state": {"lazy_opened": False, "current_index": -1},
+                "lyrics": replay_lyrics,
+            },
+            "events": [
+                {
+                    "type": "asr_step",
+                    "seq": 1,
+                    "elapsed_sec": 2.0,
+                    "asr": {
+                        "text": "はじまりのうた",
+                        "initial_prompt": "はじまりのうた",
+                        "segments": [
+                            {"text": "はじまりのうた", "avg_logprob": -0.18, "no_speech_prob": 0.03, "compression_ratio": 0.85}
+                        ],
+                    },
+                    "playback": {},
+                    "decision": "matched_phase1",
+                    "matched_index": 0,
+                },
+                {
+                    "type": "asr_step",
+                    "seq": 2,
+                    "elapsed_sec": 8.0,
+                    "asr": {
+                        "text": echo_step_prompt,
+                        "initial_prompt": echo_step_prompt,
+                        "segments": [
+                            {"text": echo_step_prompt, "avg_logprob": -0.14, "no_speech_prob": 0.05, "compression_ratio": 1.15}
+                        ],
+                    },
+                    "playback": {},
+                    "decision": "matched_phase1",
+                    "matched_index": 4,
+                },
+                {
+                    "type": "asr_step",
+                    "seq": 3,
+                    "elapsed_sec": 10.0,
+                    "asr": {
+                        "text": "あしたのそら",
+                        "initial_prompt": "あしたのそら",
+                        "segments": [
+                            {"text": "あしたのそら", "avg_logprob": -0.20, "no_speech_prob": 0.04, "compression_ratio": 0.85}
+                        ],
+                    },
+                    "playback": {},
+                    "decision": "matched_phase1",
+                    "matched_index": 1,
+                },
+            ],
+        }
+        run_unfiltered = eval_matching.replay_trace(
+            echo_trace,
+            eval_matching.parse_strategy_spec(
+                "beam_pos_prior:asr_filter=true,prompt_echo_filter=false"
+            ),
+            anchor_mode="eval",
+        )
+        run_filtered = eval_matching.replay_trace(
+            echo_trace,
+            eval_matching.parse_strategy_spec("beam_pos_prior:asr_filter=true"),
+            anchor_mode="eval",
+        )
+        self.assertEqual(run_unfiltered["timeline"][1]["matched_index"], 4)
+        self.assertEqual(run_unfiltered["summary"]["max_jump"], 4)
+        self.assertEqual(run_unfiltered["summary"]["jump_advances"], 1)
+        self.assertEqual(run_filtered["timeline"][1]["decision"], "asr_empty_or_filtered")
+        self.assertEqual(run_filtered["timeline"][2]["matched_index"], 1)
+        self.assertEqual(run_filtered["summary"]["max_jump"], 0)
+        self.assertEqual(run_filtered["summary"]["jump_advances"], 0)
 
     def test_engine_asr_segment_filter_and_eval_beam_asr_opt_strategy(
         self,
