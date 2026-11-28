@@ -752,7 +752,7 @@ def build_experiment_prompt(
     """Construct the ``initial_prompt`` string for the given experiment mode."""
     mode = exp.prompt_mode
     if mode == "auto":
-        mode = "none" if config.is_distilled_asr_model(exp.model) else "4lines"
+        mode = "none" if config.is_distilled_asr_model(exp.model) else "1line"
 
     if mode == "none":
         return ""
@@ -1091,6 +1091,17 @@ def evaluate_pair(
         ]
 
         if exp.asr_filter:
+            prompt_lines_for_filter = (
+                [initial_prompt]
+                if (
+                    exp.prompt_mode == "1line"
+                    or (
+                        exp.prompt_mode == "auto"
+                        and not config.is_distilled_asr_model(exp.model)
+                    )
+                )
+                else None
+            )
             filter_res = filter_asr_segments(
                 segment_details,
                 lyrics_corpus=lyrics_corpus,
@@ -1098,6 +1109,20 @@ def evaluate_pair(
                 max_no_speech_prob=float(getattr(config, "ASR_MAX_NO_SPEECH_PROB", 0.60)),
                 max_compression_ratio=float(
                     getattr(config, "ASR_MAX_COMPRESSION_RATIO", 1.35)
+                ),
+                initial_prompt=initial_prompt,
+                prompt_lines=prompt_lines_for_filter,
+                filter_prompt_echo=bool(
+                    getattr(config, "ASR_PROMPT_ECHO_FILTER_ENABLED", True)
+                ),
+                prompt_echo_max_chars=int(
+                    getattr(config, "ASR_PROMPT_ECHO_MAX_CHARS", 35)
+                ),
+                prompt_echo_similarity=float(
+                    getattr(config, "ASR_PROMPT_ECHO_SIMILARITY", 0.85)
+                ),
+                prompt_echo_min_clauses=int(
+                    getattr(config, "ASR_PROMPT_ECHO_MIN_CLAUSES", 2)
                 ),
             )
             result_text = filter_res["text"]

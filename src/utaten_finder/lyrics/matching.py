@@ -125,6 +125,89 @@ def _is_token_in_lyrics_corpus(token: str, corpus_lower: str) -> bool:
     return token in corpus_lower
 
 
+def is_prompt_echo_hallucination(
+    text: str,
+    initial_prompt: str,
+    *,
+    prompt_lines: list[str] | None = None,
+    lyrics_corpus: str | None = None,
+    max_chars: int = 35,
+    similarity_threshold: float = 0.85,
+    min_matched_clauses: int = 2,
+) -> tuple[bool, str]:
+    """Detect Whisper hallucinations that recite initial_prompt or exceed speech-rate limits."""
+    cleaned = (text or "").strip()
+    prompt_cleaned = (initial_prompt or "").strip()
+    if not cleaned or not prompt_cleaned:
+        return False, ""
+
+    norm_text = normalize_match_text(cleaned)
+    norm_prompt = normalize_match_text(prompt_cleaned)
+    if not norm_text or not norm_prompt:
+        return False, ""
+
+    # Rule A: Over-length output (>= max_chars) that closely copies initial_prompt.
+    if len(cleaned) > max_chars and len(norm_prompt) >= max(
+        15, int(len(norm_text) * 0.5)
+    ):
+        sim = (
+            max(
+                fuzz.partial_ratio(cleaned, prompt_cleaned),
+                fuzz.partial_ratio(norm_text, norm_prompt),
+            )
+            / 100.0
+        )
+        if sim >= similarity_threshold:
+            return True, "prompt_echo_overlength"
+
+    # Rule B: Output simultaneously matches >= min_matched_clauses distinct prompt lines.
+    clauses: list[str] = []
+    seen_clauses: set[str] = set()
+    if prompt_lines is not None:
+        for item in prompt_lines:
+            norm_item = normalize_match_text(str(item or "").strip())
+            if len(norm_item) >= 4 and norm_item not in seen_clauses:
+                seen_clauses.add(norm_item)
+                clauses.append(norm_item)
+    else:
+        corpus_lines = [
+            ln for ln in (lyrics_corpus or "").lower().splitlines() if ln
+        ]
+        prompt_lower = prompt_cleaned.lower()
+        single_corpus_line = any(
+            (prompt_lower in ln) or (len(norm_prompt) >= 4 and norm_prompt in ln)
+            for ln in corpus_lines
+        )
+        if not single_corpus_line and "、" in prompt_cleaned:
+            for part in prompt_cleaned.split("、"):
+                norm_part = normalize_match_text(part.strip())
+                if len(norm_part) >= 4 and norm_part not in seen_clauses:
+                    seen_clauses.add(norm_part)
+                    clauses.append(norm_part)
+
+    if len(clauses) >= min_matched_clauses and len(norm_text) >= 15:
+        matched_clauses = 0
+        matched_chars = 0
+        for clause in clauses:
+            if (
+                len(norm_text) >= len(clause)
+                and (fuzz.partial_ratio(clause, norm_text) / 100.0)
+                >= similarity_threshold
+            ):
+                matched_clauses += 1
+                matched_chars += len(clause)
+        if matched_clauses >= min_matched_clauses and (
+            "、" in cleaned
+            or (
+                matched_chars >= 12
+                and (fuzz.partial_ratio(norm_text, norm_prompt) / 100.0) >= 0.80
+            )
+        ):
+            return True, "prompt_echo_multiline"
+
+    return False, ""
+
+
 def filter_asr_segments(
     segments: list[dict[str, Any]],
     *,
@@ -133,6 +216,12 @@ def filter_asr_segments(
     max_no_speech_prob: float = 0.60,
     max_compression_ratio: float = 1.35,
     filter_interlude_fillers: bool = True,
+    initial_prompt: str = "",
+    prompt_lines: list[str] | None = None,
+    filter_prompt_echo: bool = True,
+    prompt_echo_max_chars: int = 35,
+    prompt_echo_similarity: float = 0.85,
+    prompt_echo_min_clauses: int = 2,
 ) -> dict[str, Any]:
     """Filter low-confidence Whisper segments and instrumental hallucinations."""
     raw_text_before_filter = "".join(
@@ -209,7 +298,23 @@ def filter_asr_segments(
                 _is_token_in_lyrics_corpus(key, corpus_lower)
                 for key in cand_keys
             )
-            if (
+            if filter_prompt_echo and initial_prompt:
+                is_echo, echo_reason = is_prompt_echo_hallucination(
+                    cleaned_stripped,
+                    initial_prompt,
+                    prompt_lines=prompt_lines,
+                    lyrics_corpus=lyrics_corpus,
+                    max_chars=prompt_echo_max_chars,
+                    similarity_threshold=prompt_echo_similarity,
+                    min_matched_clauses=prompt_echo_min_clauses,
+                )
+            else:
+                is_echo, echo_reason = False, ""
+
+            if is_echo:
+                drop_reason = echo_reason
+                _record_removed_phrase(cleaned_stripped)
+            elif (
                 has_repetitive_token_loop(cleaned_stripped)
                 and not present_in_lyrics
             ):
@@ -243,6 +348,34 @@ def filter_asr_segments(
             _record_removed_phrase(phrase)
             result_text = result_text.replace(phrase, "")
     result_text = result_text.strip()
+
+    if (
+        filter_prompt_echo
+        and initial_prompt
+        and result_text
+        and len(kept_segments) >= 2
+    ):
+        is_echo, echo_reason = is_prompt_echo_hallucination(
+            result_text,
+            initial_prompt,
+            prompt_lines=prompt_lines,
+            lyrics_corpus=lyrics_corpus,
+            max_chars=prompt_echo_max_chars,
+            similarity_threshold=prompt_echo_similarity,
+            min_matched_clauses=prompt_echo_min_clauses,
+        )
+        if is_echo:
+            for seg in kept_segments:
+                filtered_segments.append(
+                    {
+                        **seg,
+                        "text": str(seg.get("text") or "").strip(),
+                        "reason": echo_reason,
+                    }
+                )
+            _record_removed_phrase(result_text)
+            kept_segments.clear()
+            result_text = ""
 
     return {
         "text": result_text,
@@ -478,6 +611,9 @@ class LyricSyncEngine:
         asr_min_avg_logprob: float = -0.90,
         asr_max_no_speech_prob: float = 0.60,
         asr_max_compression_ratio: float = 1.35,
+        asr_prompt_echo_filter: bool = True,
+        asr_prompt_echo_max_chars: int = 35,
+        asr_prompt_echo_similarity: float = 0.85,
         position_prior_enabled: bool = True,
         position_prior_tolerance: float = 0.15,
         position_prior_weight: float = 0.45,
@@ -559,6 +695,9 @@ class LyricSyncEngine:
         self._asr_min_avg_logprob = float(asr_min_avg_logprob)
         self._asr_max_no_speech_prob = float(asr_max_no_speech_prob)
         self._asr_max_compression_ratio = float(asr_max_compression_ratio)
+        self._asr_prompt_echo_filter = bool(asr_prompt_echo_filter)
+        self._asr_prompt_echo_max_chars = max(1, int(asr_prompt_echo_max_chars))
+        self._asr_prompt_echo_similarity = float(asr_prompt_echo_similarity)
         self._position_prior_enabled = bool(position_prior_enabled)
         self._position_prior_tolerance = max(0.0, float(position_prior_tolerance))
         self._position_prior_weight = max(0.0, float(position_prior_weight))
@@ -663,6 +802,9 @@ class LyricSyncEngine:
             "asr_min_avg_logprob": self._asr_min_avg_logprob,
             "asr_max_no_speech_prob": self._asr_max_no_speech_prob,
             "asr_max_compression_ratio": self._asr_max_compression_ratio,
+            "asr_prompt_echo_filter": self._asr_prompt_echo_filter,
+            "asr_prompt_echo_max_chars": self._asr_prompt_echo_max_chars,
+            "asr_prompt_echo_similarity": self._asr_prompt_echo_similarity,
             "position_prior_enabled": self._position_prior_enabled,
             "position_prior_tolerance": self._position_prior_tolerance,
             "position_prior_weight": self._position_prior_weight,
@@ -1274,6 +1416,8 @@ class LyricSyncEngine:
                         "initial_prompt_enabled": config.is_initial_prompt_active(
                             config.ASR_MODEL_SIZE
                         ),
+                        "initial_prompt_lines": config.ASR_INITIAL_PROMPT_LINES,
+                        "initial_prompt_max_chars": config.ASR_INITIAL_PROMPT_MAX_CHARS,
                         "vocal_bandpass_enabled": config.ASR_VOCAL_BANDPASS_ENABLED,
                     }
                     self._trace_recorder.start_session(
@@ -1305,23 +1449,23 @@ class LyricSyncEngine:
         with self._lock:
             return self._current_index
 
-    def _build_upcoming_prompt_locked(
+    def _build_upcoming_prompt_parts_locked(
         self, max_lines: int | None = None, max_chars: int | None = None
-    ) -> str:
+    ) -> list[str]:
         if not self._lyrics:
-            return ""
+            return []
         limit_lines = (
             int(max_lines)
             if max_lines is not None
-            else int(getattr(config, "ASR_INITIAL_PROMPT_LINES", 4))
+            else int(getattr(config, "ASR_INITIAL_PROMPT_LINES", 1))
         )
         limit_chars = (
             int(max_chars)
             if max_chars is not None
-            else int(getattr(config, "ASR_INITIAL_PROMPT_MAX_CHARS", 120))
+            else int(getattr(config, "ASR_INITIAL_PROMPT_MAX_CHARS", 25))
         )
         if limit_lines <= 0 or limit_chars <= 0:
-            return ""
+            return []
 
         start_idx = max(0, self._current_index + 1)
         if self._seek_reanchor_active:
@@ -1330,7 +1474,7 @@ class LyricSyncEngine:
             if ratio is not None:
                 start_idx = max(0, self._timeline.line_for_ratio(ratio) - 1)
         if start_idx >= len(self._lyrics):
-            return ""
+            return []
 
         parts: list[str] = []
         total_chars = 0
@@ -1348,7 +1492,16 @@ class LyricSyncEngine:
             total_chars += sep_len + len(orig)
             if len(parts) >= limit_lines:
                 break
-        return "、".join(parts)
+        return parts
+
+    def _build_upcoming_prompt_locked(
+        self, max_lines: int | None = None, max_chars: int | None = None
+    ) -> str:
+        return "、".join(
+            self._build_upcoming_prompt_parts_locked(
+                max_lines=max_lines, max_chars=max_chars
+            )
+        )
 
     def get_upcoming_prompt(
         self, max_lines: int | None = None, max_chars: int | None = None
@@ -1364,10 +1517,12 @@ class LyricSyncEngine:
     ) -> dict[str, Any]:
         """Return current lyric context (initial prompt, corpus, track slug) for ASR."""
         with self._lock:
+            parts = self._build_upcoming_prompt_parts_locked(
+                max_lines=max_lines, max_chars=max_chars
+            )
             return {
-                "initial_prompt": self._build_upcoming_prompt_locked(
-                    max_lines=max_lines, max_chars=max_chars
-                ),
+                "initial_prompt": "、".join(parts),
+                "initial_prompt_lines": parts,
                 "lyrics_corpus": self._lyrics_corpus,
                 "track_slug": self._track_slug,
                 "current_index": self._current_index,
@@ -2899,12 +3054,22 @@ class LyricSyncEngine:
                 and isinstance(asr_payload.get("segments"), list)
                 and asr_payload["segments"]
             ):
+                raw_prompt_lines = asr_payload.get("initial_prompt_lines")
                 filtered_res = filter_asr_segments(
                     asr_payload["segments"],
                     lyrics_corpus=self._lyrics_corpus,
                     min_avg_logprob=self._asr_min_avg_logprob,
                     max_no_speech_prob=self._asr_max_no_speech_prob,
                     max_compression_ratio=self._asr_max_compression_ratio,
+                    initial_prompt=str(asr_payload.get("initial_prompt") or ""),
+                    prompt_lines=(
+                        raw_prompt_lines
+                        if isinstance(raw_prompt_lines, list)
+                        else None
+                    ),
+                    filter_prompt_echo=self._asr_prompt_echo_filter,
+                    prompt_echo_max_chars=self._asr_prompt_echo_max_chars,
+                    prompt_echo_similarity=self._asr_prompt_echo_similarity,
                 )
                 cleaned_text = filtered_res["text"]
                 asr_payload["text"] = cleaned_text

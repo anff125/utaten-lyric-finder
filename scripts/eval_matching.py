@@ -93,6 +93,9 @@ _BASELINE_PARAM_CASTERS: dict[str, tuple[str, Any]] = {
     "min_logprob": ("asr_min_avg_logprob", float),
     "max_no_speech": ("asr_max_no_speech_prob", float),
     "max_comp_ratio": ("asr_max_compression_ratio", float),
+    "prompt_echo_filter": ("asr_prompt_echo_filter", _parse_bool),
+    "prompt_echo_max_chars": ("asr_prompt_echo_max_chars", int),
+    "prompt_echo_sim": ("asr_prompt_echo_similarity", float),
     "pos_prior": ("position_prior_enabled", _parse_bool),
     "pos_tol": ("position_prior_tolerance", float),
     "pos_weight": ("position_prior_weight", float),
@@ -366,6 +369,21 @@ class BaselineStrategy(ReplayStrategy):
             "asr_max_compression_ratio": float(
                 self._resolve_param(
                     "asr_max_compression_ratio", matcher_cfg, 1.35
+                )
+            ),
+            "asr_prompt_echo_filter": bool(
+                self._resolve_param(
+                    "asr_prompt_echo_filter", matcher_cfg, True
+                )
+            ),
+            "asr_prompt_echo_max_chars": int(
+                self._resolve_param(
+                    "asr_prompt_echo_max_chars", matcher_cfg, 35
+                )
+            ),
+            "asr_prompt_echo_similarity": float(
+                self._resolve_param(
+                    "asr_prompt_echo_similarity", matcher_cfg, 0.85
                 )
             ),
             "position_prior_enabled": bool(
