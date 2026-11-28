@@ -1412,6 +1412,9 @@ class LyricSyncEngine:
                         "language": config.ASR_LANGUAGE,
                         "beam_size": config.ASR_BEAM_SIZE,
                         "best_of": config.ASR_BEST_OF,
+                        "temperature": config.ASR_TEMPERATURE,
+                        "max_new_tokens": config.ASR_MAX_NEW_TOKENS,
+                        "without_timestamps": config.ASR_WITHOUT_TIMESTAMPS,
                         "condition_on_previous_text": config.ASR_CONDITION_ON_PREVIOUS_TEXT,
                         "initial_prompt_enabled": config.is_initial_prompt_active(
                             config.ASR_MODEL_SIZE
