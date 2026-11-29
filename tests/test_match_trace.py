@@ -320,9 +320,11 @@ class TestEngineDiagnosticsAndProgress(unittest.TestCase):
                 jump_info = engine.apply_manual_jump(0)
                 self.assertIsNotNone(jump_info)
 
-                clock.now = 1020.0
+                # Advance monotonic playback (~162s / 180s = 0.90) so line 6/7 aligns with playback
+                # without triggering the extreme overshoot guard while testing Phase 2 recovery.
+                clock.now = 1140.0
                 engine.evaluate_recognized_text("あ")
-                clock.now = 1030.0
+                clock.now = 1150.0
                 m4, t4 = engine.evaluate_recognized_text("忘れられない言葉を抱いて")
                 self.assertIsNotNone(m4)
                 assert m4 is not None
