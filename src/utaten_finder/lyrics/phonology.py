@@ -6,10 +6,806 @@ from typing import Any
 
 from rapidfuzz import fuzz
 
-_EXTRA_PUNCT_RE = re.compile(r"[・･（）()\[\]【】\"'“”‘’♪♫☆★]")
+_EXTRA_PUNCT_RE = re.compile(r"[・･（）()\[\]【】\"'“”‘’♪♫☆★○◯]")
 _SMALL_VOWEL_MAP = str.maketrans("ぁぃぅぇぉ", "あいうえお")
 _HOMOPHONE_MAP = str.maketrans("をぢづゐゑ", "おじずいえ")
 _PARTICLE_MAP = str.maketrans("はへ", "わえ")
+_FULLWIDTH_DIGITS_MAP = str.maketrans("０１２３４５６７８９", "0123456789")
+_FULLWIDTH_ASCII_LOWER_MAP = str.maketrans(
+    "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+)
+
+_DIGIT_READINGS: dict[str, str] = {
+    "0": "ぜろ",
+    "1": "いち",
+    "2": "に",
+    "3": "さん",
+    "4": "よん",
+    "5": "ご",
+    "6": "ろく",
+    "7": "なな",
+    "8": "はち",
+    "9": "きゅう",
+}
+_TSU_COUNTER_MAP: dict[str, str] = {
+    "1": "ひとつ",
+    "2": "ふたつ",
+    "3": "みっつ",
+    "4": "よっつ",
+    "5": "いつつ",
+    "6": "むっつ",
+    "7": "ななつ",
+    "8": "やっつ",
+    "9": "ここのつ",
+}
+_THOUSANDS_READINGS: dict[int, str] = {
+    1: "せん",
+    2: "にせん",
+    3: "さんぜん",
+    4: "よんせん",
+    5: "ごせん",
+    6: "ろくせん",
+    7: "ななせん",
+    8: "はっせん",
+    9: "きゅうせん",
+}
+_HUNDREDS_READINGS: dict[int, str] = {
+    1: "ひゃく",
+    2: "にひゃく",
+    3: "さんびゃく",
+    4: "よんひゃく",
+    5: "ごひゃく",
+    6: "ろっぴゃく",
+    7: "ななひゃく",
+    8: "はっぴゃく",
+    9: "きゅうひゃく",
+}
+_TENS_READINGS: dict[int, str] = {
+    1: "じゅう",
+    2: "にじゅう",
+    3: "さんじゅう",
+    4: "よんじゅう",
+    5: "ごじゅう",
+    6: "ろくじゅう",
+    7: "ななじゅう",
+    8: "はちじゅう",
+    9: "きゅうじゅう",
+}
+_ONES_READINGS: dict[int, str] = {
+    1: "いち",
+    2: "に",
+    3: "さん",
+    4: "よん",
+    5: "ご",
+    6: "ろく",
+    7: "なな",
+    8: "はち",
+    9: "きゅう",
+}
+
+_LATIN_TOKEN_RE = re.compile(r"[a-z]+(?:'[a-z]+)*", re.IGNORECASE)
+_TEMP_CELSIUS_RE = re.compile(r"(\d+)℃")
+_COUNTER_1_NIN_RE = re.compile(r"(?<!\d)1(?:人|にん|ひと)")
+_COUNTER_2_NIN_RE = re.compile(r"(?<!\d)2(?:人|にん|ひと)")
+_COUNTER_TSU_RE = re.compile(r"(?<!\d)([1-9])つ")
+_COUNTER_4_JI_RE = re.compile(r"(?<!\d)4(?:時|じ)")
+_COUNTER_7_JI_RE = re.compile(r"(?<!\d)7(?:時|じ)")
+_COUNTER_9_JI_RE = re.compile(r"(?<!\d)9(?:時|じ)")
+_COUNTER_1_KAI_RE = re.compile(r"(?<!\d)1(?:回|かい)")
+_COUNTER_1_KAGETSU_RE = re.compile(r"(?<!\d)1(?:ヶ月|か月|ヵ月|ケ月|かげつ)")
+_DIGIT_RUN_RE = re.compile(r"[0-9]+")
+
+
+def _read_under_10000(value: int) -> str:
+    parts: list[str] = []
+    q = value // 1000
+    h = (value % 1000) // 100
+    t = (value % 100) // 10
+    o = value % 10
+    if q:
+        parts.append(_THOUSANDS_READINGS[q])
+    if h:
+        parts.append(_HUNDREDS_READINGS[h])
+    if t:
+        parts.append(_TENS_READINGS[t])
+    if o:
+        parts.append(_ONES_READINGS[o])
+    return "".join(parts)
+
+
+def _digits_to_japanese_hiragana(digits: str) -> str:
+    if not digits:
+        return ""
+    if digits == "0":
+        return "ぜろ"
+    if len(digits) > 1 and digits.startswith("0"):
+        return "".join(_DIGIT_READINGS[ch] for ch in digits)
+    value = int(digits)
+    if value == 0:
+        return "ぜろ"
+    if (len(digits) >= 5 and value % 100 != 0) or value > 99999999:
+        return "".join(_DIGIT_READINGS[ch] for ch in digits)
+    if value < 10000:
+        return _read_under_10000(value)
+    man = value // 10000
+    rem = value % 10000
+    return f"{_read_under_10000(man)}まん{_read_under_10000(rem) if rem else ''}"
+
+
+def normalize_japanese_numbers(text: str) -> str:
+    """Normalize fullwidth digits and common Japanese numeric/counter readings to hiragana."""
+    if not text:
+        return ""
+    s = text.translate(_FULLWIDTH_DIGITS_MAP)
+    if not _DIGIT_RUN_RE.search(s):
+        return s
+    s = _TEMP_CELSIUS_RE.sub(r"\1ど", s)
+    s = _COUNTER_1_NIN_RE.sub("ひとり", s)
+    s = _COUNTER_2_NIN_RE.sub("ふたり", s)
+    s = _COUNTER_TSU_RE.sub(lambda m: _TSU_COUNTER_MAP[m.group(1)], s)
+    s = _COUNTER_4_JI_RE.sub("よじ", s)
+    s = _COUNTER_7_JI_RE.sub("しちじ", s)
+    s = _COUNTER_9_JI_RE.sub("くじ", s)
+    s = _COUNTER_1_KAI_RE.sub("いっかい", s)
+    s = _COUNTER_1_KAGETSU_RE.sub("いっかげつ", s)
+    return _DIGIT_RUN_RE.sub(lambda m: _digits_to_japanese_hiragana(m.group(0)), s)
+
+
+# Short scat / vocalization tokens kept as-is to avoid collapsing or shrinking below short-line guards.
+_VOCALIZATION_PASSTHROUGH: frozenset[str] = frozenset(
+    {
+        "ah",
+        "oh",
+        "uh",
+        "hu",
+        "ya",
+        "da",
+        "la",
+        "du",
+        "lu",
+        "tu",
+        "sa",
+        "ha",
+        "di",
+        "wo",
+        "de",
+    }
+)
+
+# Compact lexicon of high-frequency English words/contractions in J-pop/rap lyrics.
+_EN_LEXICON: dict[str, str] = {
+    "a": "あ",
+    "again": "あげいん",
+    "alive": "あらいぶ",
+    "all": "おーる",
+    "alone": "あろーん",
+    "alright": "おーるらいと",
+    "always": "おーるうぇいず",
+    "am": "あむ",
+    "an": "あん",
+    "and": "あんど",
+    "another": "あなざー",
+    "anything": "えにしんぐ",
+    "are": "あー",
+    "around": "あらうんど",
+    "as": "あず",
+    "at": "あっと",
+    "away": "あうぇい",
+    "ay": "えい",
+    "baby": "べいびー",
+    "back": "ばっく",
+    "bad": "ばっど",
+    "bang": "ばん",
+    "be": "びー",
+    "beat": "びーと",
+    "beautiful": "びゅーてぃふる",
+    "bedroom": "べっどるーむ",
+    "believe": "びりーぶ",
+    "best": "べすと",
+    "big": "びっぐ",
+    "black": "ぶらっく",
+    "blah": "ぶら",
+    "blue": "ぶるー",
+    "boy": "ぼーい",
+    "break": "ぶれいく",
+    "bring": "ぶりんぐ",
+    "but": "ばっと",
+    "by": "ばい",
+    "bye": "ばい",
+    "c": "しー",
+    "can": "きゃん",
+    "can't": "きゃんと",
+    "cant": "きゃんと",
+    "cause": "こーず",
+    "chainsaw": "ちぇーんそー",
+    "change": "ちぇんじ",
+    "chupacabra": "ちゅぱかぶら",
+    "close": "くろーず",
+    "cold": "こーるど",
+    "come": "かむ",
+    "could": "くっど",
+    "crazy": "くれいじー",
+    "cry": "くらい",
+    "dance": "だんす",
+    "dancing": "だんしんぐ",
+    "dark": "だーく",
+    "day": "でい",
+    "daylight": "でいらいと",
+    "dead": "でっど",
+    "deep": "でぃーぷ",
+    "die": "だい",
+    "do": "どぅ",
+    "don't": "どんと",
+    "dont": "どんと",
+    "down": "だうん",
+    "dracula": "どらきゅら",
+    "dream": "どりーむ",
+    "end": "えんど",
+    "even": "いーぶん",
+    "ever": "えばー",
+    "every": "えぶり",
+    "everybody": "えぶりばでぃ",
+    "everything": "えぶりしんぐ",
+    "everytime": "えぶりたいむ",
+    "eye": "あい",
+    "eyes": "あいず",
+    "face": "ふぇいす",
+    "fake": "ふぇいく",
+    "fall": "ふぉーる",
+    "fallin": "ふぉーりん",
+    "falling": "ふぉーりんぐ",
+    "fast": "ふぁすと",
+    "feel": "ふぃーる",
+    "feeling": "ふぃーりんぐ",
+    "find": "ふぁいんど",
+    "fine": "ふぁいん",
+    "fire": "ふぁいあ",
+    "five": "ふぁいぶ",
+    "flash": "ふらっしゅ",
+    "fly": "ふらい",
+    "for": "ふぉー",
+    "forever": "ふぉーえばー",
+    "forget": "ふぉーげっと",
+    "four": "ふぉー",
+    "free": "ふりー",
+    "from": "ふろむ",
+    "get": "げっと",
+    "girl": "がーる",
+    "give": "ぎぶ",
+    "go": "ごー",
+    "going": "ごーいんぐ",
+    "gonna": "ごな",
+    "good": "ぐっど",
+    "goodbye": "ぐっばい",
+    "goodnight": "ぐっどないと",
+    "got": "ごっと",
+    "gotta": "ごった",
+    "haha": "はは",
+    "hand": "はんど",
+    "hands": "はんず",
+    "happy": "はっぴー",
+    "hard": "はーど",
+    "hate": "へいと",
+    "have": "はぶ",
+    "he": "ひー",
+    "heart": "はーと",
+    "hello": "はろー",
+    "here": "ひあ",
+    "hey": "へい",
+    "high": "はい",
+    "hold": "ほーるど",
+    "home": "ほーむ",
+    "hope": "ほーぷ",
+    "hot": "ほっと",
+    "how": "はう",
+    "huh": "はっ",
+    "i": "あい",
+    "i'll": "あいる",
+    "i'm": "あいむ",
+    "ill": "あいる",
+    "im": "あいむ",
+    "in": "いん",
+    "into": "いんとぅ",
+    "intro": "いんとろ",
+    "is": "いず",
+    "it": "いっと",
+    "it's": "いっつ",
+    "its": "いっつ",
+    "just": "じゃすと",
+    "keep": "きーぷ",
+    "kill": "きる",
+    "know": "のー",
+    "left": "れふと",
+    "let": "れっと",
+    "let's": "れっつ",
+    "lets": "れっつ",
+    "life": "らいふ",
+    "light": "らいと",
+    "like": "らいく",
+    "little": "りとる",
+    "live": "りぶ",
+    "lonely": "ろんりー",
+    "long": "ろんぐ",
+    "look": "るっく",
+    "lost": "ろすと",
+    "love": "らぶ",
+    "lyrical": "りりかる",
+    "make": "めいく",
+    "man": "まん",
+    "many": "めにー",
+    "massacre": "まさかー",
+    "me": "みー",
+    "midnight": "みっどないと",
+    "mind": "まいんど",
+    "mirage": "みらーじゅ",
+    "miss": "みす",
+    "moon": "むーん",
+    "more": "もあ",
+    "morning": "もーにんぐ",
+    "move": "むーぶ",
+    "much": "まっち",
+    "music": "みゅーじっく",
+    "my": "まい",
+    "myself": "まいせるふ",
+    "need": "にーど",
+    "never": "ねばー",
+    "new": "にゅー",
+    "night": "ないと",
+    "no": "のー",
+    "nobody": "のーばでぃ",
+    "not": "のっと",
+    "nothing": "なっしんぐ",
+    "now": "なう",
+    "of": "おぶ",
+    "ok": "おーけー",
+    "okay": "おーけー",
+    "old": "おーるど",
+    "on": "おん",
+    "one": "わん",
+    "only": "おんりー",
+    "open": "おーぷん",
+    "or": "おあ",
+    "out": "あうと",
+    "over": "おーばー",
+    "pain": "ぺいん",
+    "party": "ぱーてぃー",
+    "people": "ぴーぷる",
+    "play": "ぷれい",
+    "please": "ぷりーず",
+    "rain": "れいん",
+    "ready": "れでぃ",
+    "real": "りある",
+    "really": "りありー",
+    "red": "れっど",
+    "remember": "りめんばー",
+    "right": "らいと",
+    "run": "らん",
+    "sad": "さっど",
+    "said": "せっど",
+    "say": "せい",
+    "see": "しー",
+    "she": "しー",
+    "shining": "しゃいにんぐ",
+    "shit": "しっと",
+    "should": "しゅっど",
+    "shut": "しゃっと",
+    "sick": "しっく",
+    "singin": "しんぎん",
+    "sky": "すかい",
+    "sleep": "すりーぷ",
+    "slow": "すろー",
+    "small": "すもーる",
+    "smile": "すまいる",
+    "so": "そー",
+    "some": "さむ",
+    "someone": "さむわん",
+    "something": "さむしんぐ",
+    "sometime": "さむたいむ",
+    "sometimes": "さむたいむず",
+    "song": "そんぐ",
+    "sorry": "そーりー",
+    "sorrow": "そろー",
+    "sorrows": "そろーず",
+    "star": "すたー",
+    "stars": "すたーず",
+    "start": "すたーと",
+    "state": "すていと",
+    "stay": "すてい",
+    "step": "すてっぷ",
+    "still": "すてぃる",
+    "stop": "すとっぷ",
+    "strong": "すとろんぐ",
+    "sun": "さん",
+    "sweet": "すいーと",
+    "take": "ていく",
+    "tears": "てぃあーず",
+    "thank": "さんく",
+    "thanks": "さんくす",
+    "that": "ざっと",
+    "that's": "ざっつ",
+    "thats": "ざっつ",
+    "the": "ざ",
+    "there": "ぜあ",
+    "they": "ぜい",
+    "thing": "しんぐ",
+    "think": "しんく",
+    "this": "でぃす",
+    "three": "すりー",
+    "time": "たいむ",
+    "to": "とぅ",
+    "today": "とぅでい",
+    "together": "とぅげざー",
+    "tomorrow": "とぅもろー",
+    "tonight": "とぅないと",
+    "too": "とぅー",
+    "top": "とっぷ",
+    "true": "とぅるー",
+    "try": "とらい",
+    "turn": "たーん",
+    "two": "とぅー",
+    "under": "あんだー",
+    "until": "あんてぃる",
+    "up": "あっぷ",
+    "very": "べりー",
+    "wait": "うぇいと",
+    "wake": "うぇいく",
+    "walk": "うぉーく",
+    "wanna": "わな",
+    "want": "うぉんと",
+    "warning": "うぉーにんぐ",
+    "way": "うぇい",
+    "we": "うぃー",
+    "we're": "うぃあ",
+    "were": "うぃあ",
+    "what": "ほわっと",
+    "what's": "ほわっつ",
+    "whats": "ほわっつ",
+    "when": "ほえん",
+    "where": "ほえあ",
+    "white": "ほわいと",
+    "who": "ふー",
+    "why": "ほわい",
+    "wind": "うぃんど",
+    "with": "うぃず",
+    "won't": "うぉんと",
+    "wont": "うぉんと",
+    "wonderland": "わんだーらんど",
+    "world": "わーるど",
+    "would": "うっど",
+    "wow": "わお",
+    "wrong": "ろんぐ",
+    "yeah": "いえー",
+    "yes": "いえす",
+    "you": "ゆー",
+    "you're": "ゆあ",
+    "your": "ゆあ",
+    "youre": "ゆあ",
+    "yourself": "ゆあせるふ",
+    "yummy": "やみー",
+    "zero": "ぜろ",
+}
+
+_ROMAJI_SYLLABLES: dict[str, str] = {
+    "kya": "きゃ", "kyu": "きゅ", "kyo": "きょ",
+    "gya": "ぎゃ", "gyu": "ぎゅ", "gyo": "ぎょ",
+    "sha": "しゃ", "shi": "し", "shu": "しゅ", "she": "しぇ", "sho": "しょ",
+    "sya": "しゃ", "syu": "しゅ", "syo": "しょ",
+    "cha": "ちゃ", "chi": "ち", "chu": "ちゅ", "che": "ちぇ", "cho": "ちょ",
+    "tya": "ちゃ", "tyu": "ちゅ", "tyo": "ちょ",
+    "tsu": "つ",
+    "nya": "にゃ", "nyu": "にゅ", "nyo": "にょ",
+    "hya": "ひゃ", "hyu": "ひゅ", "hyo": "ひょ",
+    "bya": "びゃ", "byu": "びゅ", "byo": "びょ",
+    "pya": "ぴゃ", "pyu": "ぴゅ", "pyo": "ぴょ",
+    "mya": "みゃ", "myu": "みゅ", "myo": "みょ",
+    "rya": "りゃ", "ryu": "りゅ", "ryo": "りょ",
+    "jya": "じゃ", "jyu": "じゅ", "jyo": "じょ",
+    "dya": "ぢゃ", "dyu": "ぢゅ", "dyo": "ぢょ",
+    "ka": "か", "ki": "き", "ku": "く", "ke": "け", "ko": "こ",
+    "ga": "が", "gi": "ぎ", "gu": "ぐ", "ge": "げ", "go": "ご",
+    "sa": "さ", "si": "し", "su": "す", "se": "せ", "so": "そ",
+    "za": "ざ", "zi": "じ", "zu": "ず", "ze": "ぜ", "zo": "ぞ",
+    "ja": "じゃ", "ji": "じ", "ju": "じゅ", "je": "じぇ", "jo": "じょ",
+    "ta": "た", "ti": "てぃ", "tu": "とぅ", "te": "て", "to": "と",
+    "da": "だ", "di": "でぃ", "du": "どぅ", "de": "で", "do": "ど",
+    "na": "な", "ni": "に", "nu": "ぬ", "ne": "ね", "no": "の",
+    "ha": "は", "hi": "ひ", "hu": "ふ", "fu": "ふ", "he": "へ", "ho": "ほ",
+    "ba": "ば", "bi": "び", "bu": "ぶ", "be": "べ", "bo": "ぼ",
+    "pa": "ぱ", "pi": "ぴ", "pu": "ぷ", "pe": "ぺ", "po": "ぽ",
+    "ma": "ま", "mi": "み", "mu": "む", "me": "め", "mo": "も",
+    "ya": "や", "yu": "ゆ", "yo": "よ",
+    "ra": "ら", "ri": "り", "ru": "る", "re": "れ", "ro": "ろ",
+    "wa": "わ", "wi": "うぃ", "we": "うぇ", "wo": "を",
+    "a": "あ", "i": "い", "u": "う", "e": "え", "o": "お",
+}
+_ROMAJI_GEMINATE = frozenset("kstpgzbcdjfh")
+
+
+def _romaji_to_hiragana(token: str) -> str | None:
+    """Convert strict Japanese Romaji token to hiragana, or return None if invalid."""
+    if not token or "'" in token:
+        return None
+    out: list[str] = []
+    i = 0
+    n = len(token)
+    while i < n:
+        matched = False
+        for width in (3, 2, 1):
+            if i + width <= n:
+                chunk = token[i : i + width]
+                kana = _ROMAJI_SYLLABLES.get(chunk)
+                if kana is not None:
+                    out.append(kana)
+                    i += width
+                    matched = True
+                    break
+        if matched:
+            continue
+        ch = token[i]
+        if ch == "n":
+            out.append("ん")
+            i += 1
+            continue
+        if (
+            i + 1 < n
+            and ch == token[i + 1]
+            and ch in _ROMAJI_GEMINATE
+        ):
+            out.append("っ")
+            i += 1
+            continue
+        return None
+    return "".join(out)
+
+
+def _segment_lexicon_exact(token: str) -> str | None:
+    """Split a concatenated Latin token into >= 2 exact _EN_LEXICON entries via DP."""
+    n = len(token)
+    if n < 4:
+        return None
+    # dp[i] = (piece_count, parts_list) for prefix token[:i]
+    dp: list[tuple[int, list[str]] | None] = [None] * (n + 1)
+    dp[0] = (0, [])
+    for i in range(n):
+        cur = dp[i]
+        if cur is None:
+            continue
+        cnt, parts = cur
+        for j in range(i + 1, n + 1):
+            sub = token[i:j]
+            kana = _EN_LEXICON.get(sub)
+            if kana is None:
+                continue
+            cand_cnt = cnt + 1
+            prev_best = dp[j]
+            if prev_best is None or cand_cnt < prev_best[0]:
+                dp[j] = (cand_cnt, parts + [kana])
+    res = dp[n]
+    if res is not None and res[0] >= 2:
+        return "".join(res[1])
+    return None
+
+
+_EN_ONSET_MAP: dict[str, dict[str, str]] = {
+    "k": {"a": "か", "e": "け", "i": "き", "o": "こ", "u": "く"},
+    "g": {"a": "が", "e": "げ", "i": "ぎ", "o": "ご", "u": "ぐ"},
+    "s": {"a": "さ", "e": "せ", "i": "し", "o": "そ", "u": "す"},
+    "z": {"a": "ざ", "e": "ぜ", "i": "じ", "o": "ぞ", "u": "ず"},
+    "t": {"a": "た", "e": "て", "i": "てぃ", "o": "と", "u": "とぅ"},
+    "d": {"a": "だ", "e": "で", "i": "でぃ", "o": "ど", "u": "どぅ"},
+    "n": {"a": "な", "e": "ね", "i": "に", "o": "の", "u": "ぬ"},
+    "h": {"a": "は", "e": "へ", "i": "ひ", "o": "ほ", "u": "ふ"},
+    "b": {"a": "ば", "e": "べ", "i": "び", "o": "ぼ", "u": "ぶ"},
+    "p": {"a": "ぱ", "e": "ぺ", "i": "ぴ", "o": "ぽ", "u": "ぷ"},
+    "m": {"a": "ま", "e": "め", "i": "み", "o": "も", "u": "む"},
+    "r": {"a": "ら", "e": "れ", "i": "り", "o": "ろ", "u": "る"},
+    "l": {"a": "ら", "e": "れ", "i": "り", "o": "ろ", "u": "る"},
+    "v": {"a": "ば", "e": "べ", "i": "び", "o": "ぼ", "u": "ぶ"},
+    "f": {"a": "ふぁ", "e": "ふぇ", "i": "ふぃ", "o": "ふぉ", "u": "ふ"},
+    "w": {"a": "わ", "e": "うぇ", "i": "うぃ", "o": "うぉ", "u": "う"},
+    "y": {"a": "や", "e": "いぇ", "i": "い", "o": "よ", "u": "ゆ"},
+    "j": {"a": "じゃ", "e": "じぇ", "i": "じ", "o": "じょ", "u": "じゅ"},
+    "sh": {"a": "しゃ", "e": "しぇ", "i": "し", "o": "しょ", "u": "しゅ"},
+    "ch": {"a": "ちゃ", "e": "ちぇ", "i": "ち", "o": "ちょ", "u": "ちゅ"},
+    "th": {"a": "さ", "e": "せ", "i": "し", "o": "そ", "u": "す"},
+    "ph": {"a": "ふぁ", "e": "ふぇ", "i": "ふぃ", "o": "ふぉ", "u": "ふ"},
+    "qu": {"a": "くぁ", "e": "くぇ", "i": "くぃ", "o": "くぉ", "u": "く"},
+}
+_EN_CODA_MAP: dict[str, str] = {
+    "k": "く", "g": "ぐ", "s": "す", "z": "ず", "t": "と", "d": "ど",
+    "n": "ん", "m": "む", "h": "", "b": "ぶ", "p": "ぷ", "r": "ー",
+    "l": "る", "v": "ぶ", "f": "ふ", "w": "う", "y": "い", "j": "じ",
+    "c": "く", "q": "く", "x": "っくす",
+    "sh": "っしゅ", "ch": "っち", "th": "す", "ph": "ふ", "ck": "っく",
+    "ng": "んぐ",
+}
+_EN_VOWEL_DIGRAPHS: tuple[tuple[str, str], ...] = (
+    ("oo", "うー"), ("ee", "いー"), ("ea", "いー"), ("ai", "えい"),
+    ("ay", "えい"), ("ei", "えい"), ("ey", "えい"), ("ou", "あう"),
+    ("ow", "あう"), ("au", "おー"), ("aw", "おー"), ("oi", "おい"),
+    ("oy", "おい"), ("oa", "おー"), ("ie", "いー"),
+)
+_EN_SINGLE_VOWEL: dict[str, str] = {"a": "あ", "e": "え", "i": "い", "o": "お", "u": "あ"}
+
+
+def _en_grapheme_to_hiragana(token: str) -> str:
+    """Heuristic grapheme-to-hiragana fallback for unknown English words."""
+    s = token.replace("'", "")
+    if not s:
+        return ""
+    if s.startswith("kn") and len(s) > 2:
+        s = s[1:]
+    elif s.startswith("wr") and len(s) > 2:
+        s = s[1:]
+
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s.startswith("tion", i) or s.startswith("sion", i):
+            out.append("しょん")
+            i += 4
+            continue
+        if s.startswith("ture", i):
+            out.append("ちゃー")
+            i += 4
+            continue
+        if s.startswith("igh", i):
+            out.append("あい")
+            i += 3
+            continue
+
+        # Vowel digraphs at current position
+        matched_vd = False
+        for vd, vkana in _EN_VOWEL_DIGRAPHS:
+            if s.startswith(vd, i):
+                out.append(vkana)
+                i += len(vd)
+                matched_vd = True
+                break
+        if matched_vd:
+            continue
+
+        ch = s[i]
+        # Silent trailing 'e' after consonant if there was already a vowel
+        if ch == "e" and i == n - 1 and len(s) > 2 and s[i - 1] not in "aeiouy":
+            i += 1
+            continue
+
+        if ch in _EN_SINGLE_VOWEL:
+            # Simple magic-e check: V + C + e at word end
+            if (
+                i + 2 == n - 1
+                and s[i + 1] not in "aeiouy"
+                and s[i + 2] == "e"
+            ):
+                magic = {"a": "えい", "e": "いー", "i": "あい", "o": "おう", "u": "ゆー"}
+                out.append(magic[ch])
+                i += 1
+                continue
+            out.append(_EN_SINGLE_VOWEL[ch])
+            i += 1
+            continue
+
+        # Consonant onset (digraph or single)
+        if i + 1 < n and s[i : i + 2] in ("sh", "ch", "th", "ph", "qu", "ck", "ng"):
+            cons = s[i : i + 2]
+            c_len = 2
+        elif i + 1 < n and s[i : i + 2] == "wh":
+            cons = "w"
+            c_len = 2
+        else:
+            cons = ch
+            c_len = 1
+            if cons == "c":
+                nxt = s[i + 1] if i + 1 < n else ""
+                cons = "s" if nxt in "eiy" else "k"
+            elif cons == "g":
+                nxt = s[i + 1] if i + 1 < n else ""
+                cons = "j" if nxt in "eiy" else "g"
+
+        # Skip duplicate consonant (e.g. tt, pp, ll)
+        if c_len == 1 and i + 1 < n and s[i + 1] == ch and ch not in "aeiou":
+            if ch in "ktpgb":
+                out.append("っ")
+            i += 1
+            continue
+
+        nxt_pos = i + c_len
+        if nxt_pos < n and s[nxt_pos] in "aeiou" and cons in _EN_ONSET_MAP:
+            vow = s[nxt_pos]
+            # Check magic-e on following vowel
+            if (
+                nxt_pos + 2 == n - 1
+                and s[nxt_pos + 1] not in "aeiouy"
+                and s[nxt_pos + 2] == "e"
+                and vow in ("a", "i", "o")
+            ):
+                base_k = _EN_ONSET_MAP[cons][vow]
+                if vow == "a":
+                    out.append(_EN_ONSET_MAP[cons]["e"] + "い")
+                elif vow == "i":
+                    out.append(_EN_ONSET_MAP[cons]["a"] + "い")
+                else:
+                    out.append(base_k + "う")
+                i = nxt_pos + 1
+                continue
+            # Check vowel digraph after onset
+            vd_after = False
+            for vd, vkana in _EN_VOWEL_DIGRAPHS:
+                if s.startswith(vd, nxt_pos):
+                    lead = vkana[0]
+                    vmap = {"あ": "a", "い": "i", "う": "u", "え": "e", "お": "o"}
+                    mapped = _EN_ONSET_MAP[cons].get(vmap.get(lead, "a"))
+                    out.append((mapped or _EN_ONSET_MAP[cons]["a"]) + vkana[1:])
+                    i = nxt_pos + len(vd)
+                    vd_after = True
+                    break
+            if vd_after:
+                continue
+
+            # Closed syllable 'u' -> 'a' vowel sound (e.g. but -> ばっと, run -> らん)
+            eff_vow = (
+                "a"
+                if (
+                    vow == "u"
+                    and nxt_pos + 1 < n
+                    and s[nxt_pos + 1] not in "aeiouyr"
+                )
+                else vow
+            )
+            out.append(_EN_ONSET_MAP[cons][eff_vow])
+            i = nxt_pos + 1
+            continue
+
+        if nxt_pos < n and s[nxt_pos] == "y" and cons in _EN_ONSET_MAP:
+            out.append(_EN_ONSET_MAP[cons]["i"] + ("ー" if nxt_pos == n - 1 else ""))
+            i = nxt_pos + 1
+            continue
+
+        out.append(_EN_CODA_MAP.get(cons, ""))
+        i += c_len
+
+    return "".join(out)
+
+
+def _convert_latin_token_to_hiragana(token: str) -> str:
+    if not token:
+        return ""
+    if token in _VOCALIZATION_PASSTHROUGH:
+        return token
+    direct = _EN_LEXICON.get(token)
+    if direct is not None:
+        return direct
+    no_apos = token.replace("'", "")
+    if no_apos != token:
+        direct_no_apos = _EN_LEXICON.get(no_apos)
+        if direct_no_apos is not None:
+            return direct_no_apos
+
+    romaji = _romaji_to_hiragana(token)
+    if romaji is not None:
+        return romaji
+
+    segmented = _segment_lexicon_exact(no_apos)
+    if segmented is not None:
+        return segmented
+
+    return _en_grapheme_to_hiragana(token)
+
+
+def english_to_hiragana_approx(text: str) -> str:
+    """Convert English/Romaji Latin tokens into approximate hiragana for mixed-language matching."""
+    if not text:
+        return ""
+    s = text.translate(_FULLWIDTH_ASCII_LOWER_MAP).replace("’", "'")
+    if not _LATIN_TOKEN_RE.search(s):
+        return s
+    return _LATIN_TOKEN_RE.sub(
+        lambda m: _convert_latin_token_to_hiragana(m.group(0).lower()), s
+    )
+
 
 DAKUTEN_BASE_MAP: dict[str, str] = dict(
     zip(
@@ -62,11 +858,18 @@ def normalize_singing_phonology(
     include_ei: bool = False,
     drop_sokuon: bool = True,
     strip_dakuten_marks: bool = False,
+    normalize_numbers: bool = False,
+    normalize_english: bool = False,
 ) -> str:
     """Normalize Japanese singing text into phonologically equivalent kana."""
     if not text:
         return ""
-    s = _EXTRA_PUNCT_RE.sub("", text)
+    s = text
+    if normalize_numbers:
+        s = normalize_japanese_numbers(s)
+    if normalize_english:
+        s = english_to_hiragana_approx(s)
+    s = _EXTRA_PUNCT_RE.sub("", s)
     s = s.translate(_SMALL_VOWEL_MAP).translate(_HOMOPHONE_MAP)
     if normalize_particles:
         s = s.translate(_PARTICLE_MAP)

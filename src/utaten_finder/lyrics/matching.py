@@ -13,6 +13,8 @@ from rapidfuzz import fuzz
 from utaten_finder.core import config, events
 from utaten_finder.lyrics.phonology import (
     ContinuousLyricsTimeline,
+    english_to_hiragana_approx,
+    normalize_japanese_numbers,
     normalize_singing_phonology,
     score_similarity_weighted_detailed,
     smith_waterman_local_peaks,
@@ -896,6 +898,8 @@ class LyricSyncEngine:
         phono_particles: bool = True,
         phono_long_vowels: bool = True,
         phono_drop_sokuon: bool = True,
+        phono_numbers: bool = True,
+        phono_english: bool = True,
         weighted_dakuten: bool = False,
         dakuten_cost: float = 0.35,
         adjacent_pair: bool = False,
@@ -981,6 +985,8 @@ class LyricSyncEngine:
         self._phono_particles = bool(phono_particles)
         self._phono_long_vowels = bool(phono_long_vowels)
         self._phono_drop_sokuon = bool(phono_drop_sokuon)
+        self._phono_numbers = bool(phono_numbers)
+        self._phono_english = bool(phono_english)
         self._weighted_dakuten = bool(weighted_dakuten)
         self._dakuten_cost = float(dakuten_cost)
         self._adjacent_pair = bool(adjacent_pair)
@@ -1053,15 +1059,64 @@ class LyricSyncEngine:
         self._seek_ref_index = -1
         self._pending_seek_event: dict[str, Any] | None = None
 
-    def _to_match_key(self, normalized: str) -> str:
+    def _to_match_key(self, normalized: str, *, raw_text: str = "") -> str:
         if not normalized or not self._phonological_norm:
             return normalized
+        raw = raw_text.strip()
+        if (
+            raw
+            and (self._phono_numbers or self._phono_english)
+            and re.search(r"[0-9０-９A-Za-zＡ-Ｚａ-ｚ]", raw)
+        ):
+            s = raw
+            if self._phono_numbers:
+                s = normalize_japanese_numbers(s)
+            if self._phono_english:
+                s = english_to_hiragana_approx(s)
+            s = normalize_match_text(s)
+        else:
+            s = normalized
+            if self._phono_numbers:
+                s = normalize_japanese_numbers(s)
+            if self._phono_english:
+                s = english_to_hiragana_approx(s)
+            if s != normalized:
+                s = normalize_match_text(s)
         return normalize_singing_phonology(
-            normalized,
+            s,
             normalize_particles=self._phono_particles,
             collapse_long_vowels=self._phono_long_vowels,
             drop_sokuon=self._phono_drop_sokuon,
+            normalize_numbers=False,
+            normalize_english=False,
         )
+
+    def _compute_recognized_keys(self, cleaned_text: str) -> tuple[str, str]:
+        if not cleaned_text:
+            return ("", "")
+        hira_recognized = normalize_to_hiragana(cleaned_text)
+        canonical_recognized = (
+            normalize_match_text(hira_recognized) if hira_recognized else ""
+        )
+        if not canonical_recognized:
+            return ("", "")
+        if (
+            self._phonological_norm
+            and self._phono_numbers
+            and re.search(r"[0-9０-９]", cleaned_text)
+        ):
+            num_hira = normalize_to_hiragana(
+                normalize_japanese_numbers(cleaned_text)
+            )
+            match_recognized = self._to_match_key(
+                normalize_match_text(num_hira) or canonical_recognized,
+                raw_text=num_hira,
+            )
+        else:
+            match_recognized = self._to_match_key(
+                canonical_recognized, raw_text=hira_recognized
+            )
+        return canonical_recognized, match_recognized
 
     def _effective_lookahead_lines(self) -> int:
         if self._fuzzy_lookahead_lines is not None:
@@ -1110,6 +1165,8 @@ class LyricSyncEngine:
             "phono_particles": self._phono_particles,
             "phono_long_vowels": self._phono_long_vowels,
             "phono_drop_sokuon": self._phono_drop_sokuon,
+            "phono_numbers": self._phono_numbers,
+            "phono_english": self._phono_english,
             "weighted_dakuten": self._weighted_dakuten,
             "dakuten_cost": self._dakuten_cost,
             "adjacent_pair": self._adjacent_pair,
@@ -1712,7 +1769,15 @@ class LyricSyncEngine:
             now = self._clock()
             self._lyrics = list(lyrics_lines)
             self._match_keys = [
-                self._to_match_key(str(line.get("normalized") or ""))
+                self._to_match_key(
+                    str(line.get("normalized") or ""),
+                    raw_text=(
+                        str(line.get("reading") or "")
+                        if normalize_match_text(str(line.get("reading") or ""))
+                        == str(line.get("normalized") or "")
+                        else ""
+                    ),
+                )
                 for line in self._lyrics
             ]
             self._timeline = ContinuousLyricsTimeline(self._match_keys)
@@ -3460,15 +3525,8 @@ class LyricSyncEngine:
             if asr_meta is not None
             else {"text": cleaned_text}
         )
-        canonical_recognized = (
-            normalize_match_text(normalize_to_hiragana(cleaned_text))
-            if cleaned_text
-            else ""
-        )
-        match_recognized = (
-            self._to_match_key(canonical_recognized)
-            if canonical_recognized
-            else ""
+        canonical_recognized, match_recognized = self._compute_recognized_keys(
+            cleaned_text
         )
 
         match_payload: dict[str, Any] | None = None
@@ -3523,15 +3581,8 @@ class LyricSyncEngine:
                     "filtered_segments"
                 ]
                 asr_payload["segment_filtered"] = True
-                canonical_recognized = (
-                    normalize_match_text(normalize_to_hiragana(cleaned_text))
-                    if cleaned_text
-                    else ""
-                )
-                match_recognized = (
-                    self._to_match_key(canonical_recognized)
-                    if canonical_recognized
-                    else ""
+                canonical_recognized, match_recognized = (
+                    self._compute_recognized_keys(cleaned_text)
                 )
 
             if (

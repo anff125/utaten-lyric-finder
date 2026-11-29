@@ -356,8 +356,10 @@ class TestPromptAndConfigSpecs(unittest.TestCase):
 
     def test_parse_experiment_spec_and_transcribe_kwargs(self) -> None:
         defaults = eval_asr_wav.ExperimentConfig(label="default")
+        self.assertEqual(defaults.block_seconds, 3.0)
+        self.assertEqual(defaults.step_seconds, 1.5)
         exp = eval_asr_wav.parse_experiment_spec(
-            "turbo_fast:model=turbo,prompt=1line,temp=0.0,max_tokens=64,beam=3,no_ts=true,bandpass=true,block=3,step=1.5",
+            "turbo_fast:model=turbo,prompt=1line,temp=0.0,max_tokens=64,beam=3,no_ts=true,bandpass=true,block=4,step=2",
             defaults,
         )
         self.assertEqual(exp.label, "turbo_fast")
@@ -368,8 +370,8 @@ class TestPromptAndConfigSpecs(unittest.TestCase):
         self.assertEqual(exp.beam_size, 3)
         self.assertTrue(exp.without_timestamps)
         self.assertTrue(exp.bandpass)
-        self.assertEqual(exp.block_seconds, 3.0)
-        self.assertEqual(exp.step_seconds, 1.5)
+        self.assertEqual(exp.block_seconds, 4.0)
+        self.assertEqual(exp.step_seconds, 2.0)
 
         kwargs = eval_asr_wav.build_experiment_transcribe_kwargs(exp, "夜空に咲く")
         self.assertEqual(kwargs["temperature"], 0.0)
@@ -486,9 +488,9 @@ class TestEndToEndCliWithMockedWhisper(unittest.TestCase):
                         "--traces-dir",
                         str(tr_dir),
                         "--exp",
-                        "exp_none:model=large-v3,prompt=none,temp=0.0,max_tokens=64,no_ts=true",
+                        "exp_none:model=large-v3,prompt=none,temp=0.0,max_tokens=64,no_ts=true,block=4,step=2",
                         "--exp",
-                        "exp_1line:model=large-v3,prompt=1line,temp=0.0,max_tokens=64,no_ts=true,bandpass=true",
+                        "exp_1line:model=large-v3,prompt=1line,temp=0.0,max_tokens=64,no_ts=true,bandpass=true,block=4,step=2",
                         "--export-md",
                         str(md_path),
                         "--export-json",
@@ -540,9 +542,9 @@ class TestEndToEndCliWithMockedWhisper(unittest.TestCase):
                         "--traces-dir",
                         str(tr_dir),
                         "--exp",
-                        "exp_none:model=large-v3,prompt=none,temp=0.0,max_tokens=64,no_ts=true",
+                        "exp_none:model=large-v3,prompt=none,temp=0.0,max_tokens=64,no_ts=true,block=4,step=2",
                         "--exp",
-                        "exp_1line:model=large-v3,prompt=1line,temp=0.0,max_tokens=64,no_ts=true,bandpass=true",
+                        "exp_1line:model=large-v3,prompt=1line,temp=0.0,max_tokens=64,no_ts=true,bandpass=true,block=4,step=2",
                         "--export-json",
                         str(json_path),
                         "--resume",

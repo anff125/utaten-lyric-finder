@@ -147,7 +147,8 @@ def _extract_plain_text_without_rt(node: Tag) -> str:
 def _kana_to_hiragana(text: str) -> str:
     if not text:
         return ""
-    fullwidth_kana = jaconv.h2z(text, kana=True, digit=False, ascii=False)
+    halfwidth_digits = jaconv.z2h(text, kana=False, digit=True, ascii=False)
+    fullwidth_kana = jaconv.h2z(halfwidth_digits, kana=True, digit=False, ascii=False)
     return jaconv.kata2hira(fullwidth_kana)
 
 
