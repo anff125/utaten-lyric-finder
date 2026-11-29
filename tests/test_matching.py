@@ -23,10 +23,12 @@ from utaten_finder.lyrics.matching import (  # noqa: E402
     calculate_similarity_normalized,
     filter_asr_segments,
     has_repetitive_token_loop,
+    is_non_jp_en_noise_segment,
     is_prompt_echo_hallucination,
     normalize_match_text,
     normalize_to_hiragana,
     score_similarity_detailed,
+    strip_unconditional_hallucinations,
 )
 from utaten_finder.lyrics.phonology import (  # noqa: E402
     ContinuousLyricsTimeline,
@@ -952,7 +954,7 @@ class TestAsrSegmentFilterAndInitialPrompt(unittest.TestCase):
             {"text": "me", "avg_logprob": -0.50, "no_speech_prob": 0.08, "compression_ratio": 0.20},
             {"text": "お", "avg_logprob": -0.42, "no_speech_prob": 0.06, "compression_ratio": 0.27},
             {"text": "おー", "avg_logprob": -0.60, "no_speech_prob": 0.09, "compression_ratio": 0.43},
-            {"text": "バラバラバラバラ", "avg_logprob": -0.35, "no_speech_prob": 0.08, "compression_ratio": 1.41},
+            {"text": "バラバラバラバラ", "avg_logprob": -0.35, "no_speech_prob": 0.08, "compression_ratio": 2.15},
             {"text": "おうけ", "avg_logprob": -0.92, "no_speech_prob": 0.05, "compression_ratio": 0.53},
             {"text": "ねむい", "avg_logprob": -0.30, "no_speech_prob": 0.72, "compression_ratio": 0.60},
             {"text": "やさしい", "avg_logprob": -0.85, "no_speech_prob": 0.04, "compression_ratio": 0.72},
@@ -1263,6 +1265,228 @@ class TestAsrSegmentFilterAndInitialPrompt(unittest.TestCase):
         self.assertEqual(run_filtered["timeline"][2]["matched_index"], 1)
         self.assertEqual(run_filtered["summary"]["max_jump"], 0)
         self.assertEqual(run_filtered["summary"]["jump_advances"], 0)
+
+    def test_expanded_large_v3_hallucinations_and_kana_normalized_stripping(
+        self,
+    ) -> None:
+        leaked_phrases = [
+            "作詞・作曲・編曲 初音ミク",
+            "作詞・作曲・編曲・編曲 初音ミク",
+            "作詞・作曲・編曲 初音ミク映像 初音ミク",
+            "サブタイトル キミノミヤ",
+            "キミノミヤ",
+            "サブタイトル キヨヒヨ",
+            "キヨヒヨ",
+            "チャンネル登録をお願いいたします。",
+            "をお願いいたします",
+            "ご視聴有難う御座いました。",
+            "最後までご視聴頂き有難うございました。",
+        ]
+        for phrase in leaked_phrases:
+            res = filter_asr_segments(
+                [
+                    {
+                        "text": phrase,
+                        "avg_logprob": -0.20,
+                        "no_speech_prob": 0.05,
+                        "compression_ratio": 1.0,
+                    }
+                ],
+                lyrics_corpus="やさしいうそ\nおわりのはじまり",
+            )
+            self.assertEqual(res["text"], "", f"Expected {phrase!r} to be stripped")
+            self.assertTrue(res["hallucinations_removed"])
+
+        mixed_cleaned, mixed_removed = strip_unconditional_hallucinations(
+            "やさしいうそ ご視聴有難う御座いました。"
+        )
+        self.assertEqual(mixed_cleaned.strip(), "やさしいうそ")
+        self.assertTrue(mixed_removed)
+
+        # Hallucination appearing BEFORE non-punctuation lyric text must not hang and must strip cleanly.
+        leading_exact, leading_exact_removed = strip_unconditional_hallucinations(
+            "ご視聴ありがとうございました やさしいうそ"
+        )
+        self.assertEqual(leading_exact.strip(), "やさしいうそ")
+        self.assertTrue(leading_exact_removed)
+
+        leading_kanji, leading_kanji_removed = strip_unconditional_hallucinations(
+            "ご視聴有難う御座いました。やさしいうそ"
+        )
+        self.assertEqual(leading_kanji.strip(), "やさしいうそ")
+        self.assertTrue(leading_kanji_removed)
+
+        # Prefix kana repetitions right before kanji-variant outro still preserve prefix or strip outro cleanly.
+        mixed_res = filter_asr_segments(
+            [
+                {
+                    "text": "やさしいうそ ご視聴有難う御座いました。",
+                    "avg_logprob": -0.22,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 0.95,
+                }
+            ],
+            lyrics_corpus="やさしいうそ",
+        )
+        self.assertEqual(mixed_res["text"], "やさしいうそ")
+        self.assertTrue(mixed_res["hallucinations_removed"])
+
+    def test_non_jp_en_script_and_emoji_noise_filter(self) -> None:
+        jp_corpus = "やさしいうそ\n雲を抜け風下へ私だけ\ncaféで待つ"
+        noise_cases = [
+            "🐯 Sound Hodori 사운드 호돌이 サウンドゥ ホドリInstagram & Twitter バイ ホドリ",
+            "🐯 Sound Hodori 사운드 호돌이 サウンド ホドリ",
+            "🐬",
+            "사운드 호돌이",
+        ]
+        for text in noise_cases:
+            self.assertTrue(
+                is_non_jp_en_noise_segment(text, lyrics_corpus_lower=jp_corpus),
+                f"Expected {text!r} to be flagged as non-JP/EN noise",
+            )
+            res = filter_asr_segments(
+                [
+                    {
+                        "text": text,
+                        "avg_logprob": -0.25,
+                        "no_speech_prob": 0.05,
+                        "compression_ratio": 0.95,
+                    }
+                ],
+                lyrics_corpus=jp_corpus,
+            )
+            self.assertEqual(res["text"], "")
+            self.assertEqual(res["filtered_segments"][0]["reason"], "non_jp_en_noise")
+
+        # Benign lyric symbols & Latin accents must be preserved.
+        benign_res = filter_asr_segments(
+            [
+                {
+                    "text": "♪ やさしいうそ ♡",
+                    "avg_logprob": -0.22,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 0.90,
+                },
+                {
+                    "text": "caféで待つ",
+                    "avg_logprob": -0.22,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 0.90,
+                },
+            ],
+            lyrics_corpus=jp_corpus,
+        )
+        self.assertEqual(benign_res["text"], "♪ やさしいうそ ♡caféで待つ")
+        self.assertEqual(benign_res["filtered_segments"], [])
+
+        # Hangul lyrics in a Korean/bilingual song corpus are NOT dropped.
+        kr_corpus = "사랑해요\nsound hodori\nやさしいうそ"
+        kr_res = filter_asr_segments(
+            [
+                {
+                    "text": "사랑해요",
+                    "avg_logprob": -0.20,
+                    "no_speech_prob": 0.05,
+                    "compression_ratio": 0.90,
+                }
+            ],
+            lyrics_corpus=kr_corpus,
+        )
+        self.assertEqual(kr_res["text"], "사랑해요")
+        self.assertEqual(kr_res["filtered_segments"], [])
+
+    def test_recalibrated_compression_ratio_and_lyrics_corpus_protection(
+        self,
+    ) -> None:
+        chorus_corpus = (
+            "shining shining shining bright\n"
+            "hu hu hu ya ya\n"
+            "oh oh oh\n"
+            "生きてるだけでも苦しいし、どこかもわからないし、歌詞とか適当でもいいよ"
+        )
+        # 1. Valid long lines & repeated choruses in [1.35, 2.0] are preserved under default 2.0.
+        valid_segments = [
+            {
+                "text": "Shining Shining",
+                "avg_logprob": -0.30,
+                "no_speech_prob": 0.05,
+                "compression_ratio": 1.55,
+            },
+            {
+                "text": "Hu Hu Hu Ya Ya",
+                "avg_logprob": -0.35,
+                "no_speech_prob": 0.06,
+                "compression_ratio": 1.65,
+            },
+            {
+                "text": "Oh Oh Oh",
+                "avg_logprob": -0.38,
+                "no_speech_prob": 0.06,
+                "compression_ratio": 1.48,
+            },
+            {
+                "text": "生きてるだけでも苦しいし、どこかもわからないし、歌詞とか適当でもいいよ",
+                "avg_logprob": -0.15,
+                "no_speech_prob": 0.12,
+                "compression_ratio": 1.42,
+            },
+        ]
+        kept_res = filter_asr_segments(valid_segments, lyrics_corpus=chorus_corpus)
+        self.assertEqual(kept_res["filtered_segments"], [])
+        self.assertIn("Shining Shining", kept_res["text"])
+        self.assertIn("Hu Hu Hu Ya Ya", kept_res["text"])
+        self.assertIn("Oh Oh Oh", kept_res["text"])
+
+        # 2. Valid repeated chorus in lyrics_corpus with cr=2.35 (> 2.0, <= 3.0) is protected.
+        protected_res = filter_asr_segments(
+            [
+                {
+                    "text": "Shining Shining",
+                    "avg_logprob": -0.28,
+                    "no_speech_prob": 0.04,
+                    "compression_ratio": 2.35,
+                }
+            ],
+            lyrics_corpus=chorus_corpus,
+        )
+        self.assertEqual(protected_res["text"], "Shining Shining")
+        self.assertEqual(protected_res["filtered_segments"], [])
+
+        # 3. Non-lyric segment with cr > 2.0 is still dropped.
+        dropped_non_lyric = filter_asr_segments(
+            [
+                {
+                    "text": "デタラメな繰り返し",
+                    "avg_logprob": -0.30,
+                    "no_speech_prob": 0.05,
+                    "compression_ratio": 2.15,
+                }
+            ],
+            lyrics_corpus=chorus_corpus,
+        )
+        self.assertEqual(dropped_non_lyric["text"], "")
+        self.assertEqual(
+            dropped_non_lyric["filtered_segments"][0]["reason"],
+            "high_compression_ratio",
+        )
+
+        # 4. Extreme Whisper collapse loop (> 3.0) is dropped even if substring matches corpus.
+        extreme_loop = filter_asr_segments(
+            [
+                {
+                    "text": "Oh Oh Oh",
+                    "avg_logprob": -0.10,
+                    "no_speech_prob": 0.05,
+                    "compression_ratio": 3.50,
+                }
+            ],
+            lyrics_corpus=chorus_corpus,
+        )
+        self.assertEqual(extreme_loop["text"], "")
+        self.assertEqual(
+            extreme_loop["filtered_segments"][0]["reason"],
+            "high_compression_ratio",
+        )
 
     def test_engine_asr_segment_filter_and_eval_beam_asr_opt_strategy(
         self,

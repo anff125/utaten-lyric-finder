@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
+import unicodedata
 
 from rapidfuzz import fuzz
 
@@ -51,13 +52,32 @@ def normalize_to_hiragana(text):
 
 
 UNCONDITIONAL_HALLUCINATIONS: tuple[str, ...] = (
+    "最後までご視聴いただきありがとうございました",
+    "ご視聴いただきありがとうございました",
     "ご視聴ありがとうございました",
     "視聴ありがとうございました",
+    "チャンネル登録をお願いいたします",
+    "チャンネル登録をお願いします",
+    "チャンネル登録よろしくお願いします",
+    "チャンネル登録よろしくね",
     "チャンネル登録",
     "高評価",
     "よろしくお願いします",
+    "をお願いいたします",
+    "作詞・作曲・編曲 初音ミク",
+    "作詞・作曲・編曲",
+    "作詞・作曲 初音ミク",
+    "作詞作曲 初音ミク",
+    "編曲 初音ミク",
+    "字幕作成者 初音ミク",
+    "字幕作成者",
     "字幕作成",
+    "映像 初音ミク",
+    "サブタイトル キミノミヤ",
+    "サブタイトル キヨヒヨ",
     "サブタイトル",
+    "キミノミヤ",
+    "キヨヒヨ",
 )
 
 INTERLUDE_FILLER_HALLUCINATIONS: frozenset[str] = frozenset(
@@ -66,6 +86,7 @@ INTERLUDE_FILLER_HALLUCINATIONS: frozenset[str] = frozenset(
         "ごめんなさい",
         "ありがとう",
         "ありがとうございました",
+        "をお願いします",
         "おやすみ",
         "おやすみなさい",
         "お疲れ様でした",
@@ -92,6 +113,282 @@ INTERLUDE_FILLER_HALLUCINATIONS: frozenset[str] = frozenset(
 
 _REPETITIVE_LOOP_RE = re.compile(r"(.{1,6}?)\1{2,}")
 _PUNCT_STRIP_KEEP_LONG_RE = re.compile(r"[\s\u3000、。,.!！?？『』「」\\〜~…-]")
+_HALLUCINATION_STRIP_RE = re.compile(
+    r"[\s\u3000、。,.!！?？『』「」()（）【】・/／:：\\ー〜~…\-]+"
+)
+_BENIGN_LYRIC_SYMBOLS = frozenset("♪♫♡♥☆★♩♬♭♮♯")
+
+
+def _kata_to_hira(text: str) -> str:
+    return "".join(
+        chr(ord(ch) - 0x60) if "\u30a1" <= ch <= "\u30f6" else ch
+        for ch in text
+    )
+
+
+def _normalize_hallucination_key(text: str) -> str:
+    hira = _kata_to_hira(normalize_to_hiragana(text)).lower()
+    return _HALLUCINATION_STRIP_RE.sub("", hira)
+
+
+_UNCONDITIONAL_HALLUCINATIONS_SORTED: tuple[str, ...] = tuple(
+    sorted(UNCONDITIONAL_HALLUCINATIONS, key=len, reverse=True)
+)
+_UNCONDITIONAL_HALLUCINATION_KEYS: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        (
+            (phrase, _normalize_hallucination_key(phrase))
+            for phrase in UNCONDITIONAL_HALLUCINATIONS
+            if _normalize_hallucination_key(phrase)
+        ),
+        key=lambda item: len(item[1]),
+        reverse=True,
+    )
+)
+
+
+def _map_hira_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Return stripped lowercase hiragana string and source (start, end) spans."""
+    norm_chars: list[str] = []
+    norm_spans: list[tuple[int, int]] = []
+
+    if KAKASI_AVAILABLE and _kakasi is not None:
+        try:
+            converted = _kakasi.convert(text)
+        except Exception:
+            converted = None
+        if isinstance(converted, list) and converted:
+            pos = 0
+            aligned = True
+            for part in converted:
+                orig_tok = str(part.get("orig") or "")
+                hira_tok = _kata_to_hira(str(part.get("hira") or orig_tok)).lower()
+                if not orig_tok:
+                    continue
+                if text[pos : pos + len(orig_tok)] != orig_tok:
+                    aligned = False
+                    break
+                orig_start = pos
+                orig_end = pos + len(orig_tok)
+                pos = orig_end
+
+                orig_cmp = _kata_to_hira(orig_tok).lower()
+                max_common = min(len(orig_cmp), len(hira_tok))
+                prefix_len = 0
+                while (
+                    prefix_len < max_common
+                    and orig_cmp[prefix_len] == hira_tok[prefix_len]
+                ):
+                    prefix_len += 1
+                suffix_len = 0
+                while (
+                    prefix_len + suffix_len < max_common
+                    and orig_cmp[len(orig_cmp) - 1 - suffix_len]
+                    == hira_tok[len(hira_tok) - 1 - suffix_len]
+                ):
+                    suffix_len += 1
+
+                mid_orig_start = orig_start + prefix_len
+                mid_orig_end = orig_end - suffix_len
+                mid_hira_end = len(hira_tok) - suffix_len
+                for idx, ch in enumerate(hira_tok):
+                    if _HALLUCINATION_STRIP_RE.fullmatch(ch):
+                        continue
+                    if idx < prefix_len:
+                        span = (orig_start + idx, orig_start + idx + 1)
+                    elif idx >= mid_hira_end:
+                        offset = idx - mid_hira_end
+                        span = (mid_orig_end + offset, mid_orig_end + offset + 1)
+                    else:
+                        span = (mid_orig_start, mid_orig_end)
+                    norm_chars.append(ch)
+                    norm_spans.append(span)
+
+            if aligned and pos == len(text):
+                return "".join(norm_chars), norm_spans
+            norm_chars.clear()
+            norm_spans.clear()
+
+    for idx, ch in enumerate(text):
+        hira_ch = _kata_to_hira(ch).lower()
+        if _HALLUCINATION_STRIP_RE.fullmatch(hira_ch):
+            continue
+        norm_chars.append(hira_ch)
+        norm_spans.append((idx, idx + 1))
+    return "".join(norm_chars), norm_spans
+
+
+_TRAILING_HALLUCINATION_PUNCT = frozenset("。．.!！?？・")
+
+
+def strip_unconditional_hallucinations(text: str) -> tuple[str, list[str]]:
+    """Remove unconditional Whisper hallucinations via exact and kana-normalized matching."""
+    cleaned = str(text or "")
+    if not cleaned:
+        return "", []
+
+    removed: list[str] = []
+
+    def _record(phrase: str) -> None:
+        if phrase and phrase not in removed:
+            removed.append(phrase)
+
+    def _apply_delete_mask(source: str, mask: list[bool]) -> str:
+        for idx in range(1, len(source)):
+            if (
+                not mask[idx]
+                and mask[idx - 1]
+                and source[idx] in _TRAILING_HALLUCINATION_PUNCT
+            ):
+                mask[idx] = True
+        return "".join(ch for pos, ch in enumerate(source) if not mask[pos])
+
+    exact_mask = [False] * len(cleaned)
+    exact_matched = False
+    for phrase in _UNCONDITIONAL_HALLUCINATIONS_SORTED:
+        start_idx = 0
+        while True:
+            found = cleaned.find(phrase, start_idx)
+            if found < 0:
+                break
+            _record(phrase)
+            exact_matched = True
+            for pos in range(found, found + len(phrase)):
+                exact_mask[pos] = True
+            start_idx = found + len(phrase)
+    if exact_matched:
+        cleaned = _apply_delete_mask(cleaned, exact_mask)
+
+    for _ in range(4):
+        if not cleaned.strip():
+            break
+        norm_hira, norm_spans = _map_hira_with_spans(cleaned)
+        if not norm_hira:
+            break
+        delete_mask = [False] * len(cleaned)
+        matched_any = False
+        for phrase, phrase_key in _UNCONDITIONAL_HALLUCINATION_KEYS:
+            if not phrase_key or len(phrase_key) > len(norm_hira):
+                continue
+            start_idx = 0
+            while True:
+                found = norm_hira.find(phrase_key, start_idx)
+                if found < 0:
+                    break
+                end_idx = found + len(phrase_key)
+                _record(phrase)
+                matched_any = True
+                for pos in range(found, end_idx):
+                    span_start, span_end = norm_spans[pos]
+                    for char_i in range(span_start, span_end):
+                        delete_mask[char_i] = True
+                start_idx = end_idx
+        if not matched_any:
+            break
+        cleaned = _apply_delete_mask(cleaned, delete_mask)
+
+    if removed and not _normalize_hallucination_key(cleaned):
+        cleaned = ""
+    return cleaned, removed
+
+
+def _is_hangul_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0xAC00 <= code <= 0xD7AF
+        or 0x1100 <= code <= 0x11FF
+        or 0x3130 <= code <= 0x318F
+        or 0xA960 <= code <= 0xA97F
+        or 0xD7B0 <= code <= 0xD7FF
+    )
+
+
+def _is_emoji_char(ch: str) -> bool:
+    if ch in _BENIGN_LYRIC_SYMBOLS:
+        return False
+    code = ord(ch)
+    if (
+        0x1F300 <= code <= 0x1FAFF
+        or 0x2600 <= code <= 0x27BF
+        or 0x1F1E6 <= code <= 0x1F1FF
+    ):
+        return True
+    return unicodedata.category(ch) == "So" and code >= 0x2000
+
+
+def _is_jp_en_char(ch: str) -> bool:
+    code = ord(ch)
+    if "0" <= ch <= "9" or "A" <= ch <= "Z" or "a" <= ch <= "z":
+        return True
+    if 0x00C0 <= code <= 0x024F:  # Latin Extended (e.g. café)
+        return True
+    if 0xFF10 <= code <= 0xFF19 or 0xFF21 <= code <= 0xFF3A or 0xFF41 <= code <= 0xFF5A:
+        return True
+    if 0x3040 <= code <= 0x309F:  # Hiragana
+        return True
+    if 0x30A0 <= code <= 0x30FF or 0x31F0 <= code <= 0x31FF or 0xFF65 <= code <= 0xFF9F:
+        return True
+    if (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x3005 <= code <= 0x3007
+    ):
+        return True
+    return False
+
+
+def is_non_jp_en_noise_segment(
+    text: str,
+    *,
+    lyrics_corpus_lower: str = "",
+    present_in_lyrics: bool = False,
+) -> bool:
+    """Detect foreign-script (e.g. Hangul) or emoji hallucinations not present in lyrics."""
+    if present_in_lyrics or not text:
+        return False
+
+    jp_en_count = 0
+    hangul_count = 0
+    emoji_count = 0
+    other_foreign_count = 0
+
+    for ch in text:
+        if ch in _BENIGN_LYRIC_SYMBOLS or ch.isspace():
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] in ("P", "Z", "C") or cat == "Cf":
+            continue
+        if _is_emoji_char(ch):
+            emoji_count += 1
+        elif _is_hangul_char(ch):
+            hangul_count += 1
+        elif _is_jp_en_char(ch):
+            jp_en_count += 1
+        elif cat[0] == "L":
+            other_foreign_count += 1
+
+    total = jp_en_count + hangul_count + emoji_count + other_foreign_count
+    if total == 0:
+        return False
+
+    corpus_has_hangul = bool(
+        hangul_count > 0
+        and lyrics_corpus_lower
+        and any(_is_hangul_char(c) for c in lyrics_corpus_lower)
+    )
+    foreign_count = (
+        (0 if corpus_has_hangul else hangul_count)
+        + emoji_count
+        + other_foreign_count
+    )
+    if (foreign_count / total) >= 0.15:
+        return True
+    if not corpus_has_hangul and hangul_count >= 2:
+        return True
+    if emoji_count >= 1 and (hangul_count >= 1 or total <= 4):
+        return True
+    return False
 
 
 def _opt_finite_float(value: Any) -> float | None:
@@ -214,7 +511,7 @@ def filter_asr_segments(
     lyrics_corpus: str | None = None,
     min_avg_logprob: float = -0.90,
     max_no_speech_prob: float = 0.60,
-    max_compression_ratio: float = 1.35,
+    max_compression_ratio: float = 2.0,
     filter_interlude_fillers: bool = True,
     initial_prompt: str = "",
     prompt_lines: list[str] | None = None,
@@ -230,6 +527,7 @@ def filter_asr_segments(
         if isinstance(seg, dict)
     ).strip()
     corpus_lower = (lyrics_corpus or "").lower()
+    corpus_max_cr = max(max_compression_ratio * 1.5, 3.0)
 
     hallucinations_removed: list[str] = []
     kept_segments: list[dict[str, Any]] = []
@@ -243,11 +541,9 @@ def filter_asr_segments(
         if not isinstance(seg, dict):
             continue
         seg_text = str(seg.get("text") or "")
-        cleaned = seg_text
-        for phrase in UNCONDITIONAL_HALLUCINATIONS:
-            if phrase in cleaned:
-                _record_removed_phrase(phrase)
-                cleaned = cleaned.replace(phrase, "")
+        cleaned, stripped_phrases = strip_unconditional_hallucinations(seg_text)
+        for phrase in stripped_phrases:
+            _record_removed_phrase(phrase)
 
         cleaned_stripped = cleaned.strip()
         if not cleaned_stripped:
@@ -271,11 +567,6 @@ def filter_asr_segments(
             drop_reason = "high_no_speech_prob"
         elif avg_logprob is not None and avg_logprob < min_avg_logprob:
             drop_reason = "low_avg_logprob"
-        elif (
-            compression_ratio is not None
-            and compression_ratio > max_compression_ratio
-        ):
-            drop_reason = "high_compression_ratio"
         else:
             punct_stripped = _PUNCT_STRIP_KEEP_LONG_RE.sub(
                 "", cleaned_stripped
@@ -298,41 +589,56 @@ def filter_asr_segments(
                 _is_token_in_lyrics_corpus(key, corpus_lower)
                 for key in cand_keys
             )
-            if filter_prompt_echo and initial_prompt:
-                is_echo, echo_reason = is_prompt_echo_hallucination(
-                    cleaned_stripped,
-                    initial_prompt,
-                    prompt_lines=prompt_lines,
-                    lyrics_corpus=lyrics_corpus,
-                    max_chars=prompt_echo_max_chars,
-                    similarity_threshold=prompt_echo_similarity,
-                    min_matched_clauses=prompt_echo_min_clauses,
-                )
-            else:
-                is_echo, echo_reason = False, ""
 
-            if is_echo:
-                drop_reason = echo_reason
-                _record_removed_phrase(cleaned_stripped)
-            elif (
-                has_repetitive_token_loop(cleaned_stripped)
-                and not present_in_lyrics
+            if (
+                compression_ratio is not None
+                and compression_ratio > max_compression_ratio
+                and not (present_in_lyrics and compression_ratio <= corpus_max_cr)
             ):
-                drop_reason = "repetitive_loop"
-                _record_removed_phrase(cleaned_stripped)
-            elif filter_interlude_fillers and not present_in_lyrics:
-                is_filler = any(
-                    key in INTERLUDE_FILLER_HALLUCINATIONS
-                    for key in cand_keys
-                )
-                is_low_conf_single = (
-                    len(norm_seg) == 1
-                    and avg_logprob is not None
-                    and avg_logprob < -0.45
-                )
-                if is_filler or is_low_conf_single:
-                    drop_reason = "interlude_filler"
+                drop_reason = "high_compression_ratio"
+            else:
+                if filter_prompt_echo and initial_prompt:
+                    is_echo, echo_reason = is_prompt_echo_hallucination(
+                        cleaned_stripped,
+                        initial_prompt,
+                        prompt_lines=prompt_lines,
+                        lyrics_corpus=lyrics_corpus,
+                        max_chars=prompt_echo_max_chars,
+                        similarity_threshold=prompt_echo_similarity,
+                        min_matched_clauses=prompt_echo_min_clauses,
+                    )
+                else:
+                    is_echo, echo_reason = False, ""
+
+                if is_echo:
+                    drop_reason = echo_reason
                     _record_removed_phrase(cleaned_stripped)
+                elif is_non_jp_en_noise_segment(
+                    cleaned_stripped,
+                    lyrics_corpus_lower=corpus_lower,
+                    present_in_lyrics=present_in_lyrics,
+                ):
+                    drop_reason = "non_jp_en_noise"
+                    _record_removed_phrase(cleaned_stripped)
+                elif (
+                    has_repetitive_token_loop(cleaned_stripped)
+                    and not present_in_lyrics
+                ):
+                    drop_reason = "repetitive_loop"
+                    _record_removed_phrase(cleaned_stripped)
+                elif filter_interlude_fillers and not present_in_lyrics:
+                    is_filler = any(
+                        key in INTERLUDE_FILLER_HALLUCINATIONS
+                        for key in cand_keys
+                    )
+                    is_low_conf_single = (
+                        len(norm_seg) == 1
+                        and avg_logprob is not None
+                        and avg_logprob < -0.45
+                    )
+                    if is_filler or is_low_conf_single:
+                        drop_reason = "interlude_filler"
+                        _record_removed_phrase(cleaned_stripped)
 
         if drop_reason:
             filtered_segments.append(
@@ -343,10 +649,9 @@ def filter_asr_segments(
         kept_segments.append({**seg, "text": cleaned})
 
     result_text = "".join(str(seg.get("text") or "") for seg in kept_segments)
-    for phrase in UNCONDITIONAL_HALLUCINATIONS:
-        if phrase in result_text:
-            _record_removed_phrase(phrase)
-            result_text = result_text.replace(phrase, "")
+    result_text, post_stripped = strip_unconditional_hallucinations(result_text)
+    for phrase in post_stripped:
+        _record_removed_phrase(phrase)
     result_text = result_text.strip()
 
     if (
@@ -612,7 +917,7 @@ class LyricSyncEngine:
         asr_segment_filter: bool = False,
         asr_min_avg_logprob: float = -0.90,
         asr_max_no_speech_prob: float = 0.60,
-        asr_max_compression_ratio: float = 1.35,
+        asr_max_compression_ratio: float = 2.0,
         asr_prompt_echo_filter: bool = True,
         asr_prompt_echo_max_chars: int = 35,
         asr_prompt_echo_similarity: float = 0.85,

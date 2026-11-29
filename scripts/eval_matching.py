@@ -20,8 +20,8 @@ if _SRC_DIR not in sys.path:
 
 from utaten_finder.core import config  # noqa: E402
 from utaten_finder.lyrics.matching import (  # noqa: E402
-    UNCONDITIONAL_HALLUCINATIONS,
     LyricSyncEngine,
+    strip_unconditional_hallucinations,
 )
 from utaten_finder.lyrics.parser import extract_ruby_reading  # noqa: E402
 from utaten_finder.lyrics.trace import load_trace  # noqa: E402
@@ -381,7 +381,7 @@ class BaselineStrategy(ReplayStrategy):
             ),
             "asr_max_compression_ratio": float(
                 self._resolve_param(
-                    "asr_max_compression_ratio", matcher_cfg, 1.35
+                    "asr_max_compression_ratio", matcher_cfg, 2.0
                 )
             ),
             "asr_prompt_echo_filter": bool(
@@ -525,8 +525,7 @@ class BaselineStrategy(ReplayStrategy):
             and "raw_text_before_filter" in meta_for_step
         ):
             reconstructed = str(meta_for_step.get("raw_text_before_filter") or "")
-            for phrase in UNCONDITIONAL_HALLUCINATIONS:
-                reconstructed = reconstructed.replace(phrase, "")
+            reconstructed, _ = strip_unconditional_hallucinations(reconstructed)
             text_for_step = reconstructed.strip()
             meta_for_step["text"] = text_for_step
         return self._engine.evaluate_recognized_text(
