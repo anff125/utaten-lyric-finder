@@ -1108,7 +1108,7 @@ def evaluate_pair(
                 min_avg_logprob=float(getattr(config, "ASR_MIN_AVG_LOGPROB", -0.90)),
                 max_no_speech_prob=float(getattr(config, "ASR_MAX_NO_SPEECH_PROB", 0.60)),
                 max_compression_ratio=float(
-                    getattr(config, "ASR_MAX_COMPRESSION_RATIO", 1.35)
+                    getattr(config, "ASR_MAX_COMPRESSION_RATIO", 2.0)
                 ),
                 initial_prompt=initial_prompt,
                 prompt_lines=prompt_lines_for_filter,

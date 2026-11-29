@@ -1137,7 +1137,7 @@ def _asr_worker_loop(
                     getattr(config, "ASR_MAX_NO_SPEECH_PROB", 0.60)
                 ),
                 max_compression_ratio=float(
-                    getattr(config, "ASR_MAX_COMPRESSION_RATIO", 1.35)
+                    getattr(config, "ASR_MAX_COMPRESSION_RATIO", 2.0)
                 ),
                 initial_prompt=initial_prompt,
                 prompt_lines=(
