@@ -292,6 +292,23 @@ class TestUtaTenParser(unittest.TestCase):
         self.assertAlmostEqual(match["score"], 1.0, places=4)
         self.assertEqual(match["target_normalized"], "まじでそらをとぶ")
 
+    def test_normalizes_fullwidth_digits_to_halfwidth_in_reading_and_normalized(self) -> None:
+        html = """
+        <div class="lyricBody">
+          <div class="hiragana">
+            リッケン６２０<span class="ruby"><span class="rb">頂戴</span><span class="rt">ちょうだい</span></span><br/>
+            ラット１つを<br/>
+          </div>
+        </div>
+        """
+        lines = parse_utaten_lyrics(html)["lines"]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["original"], "リッケン６２０頂戴")
+        self.assertEqual(lines[0]["reading"], "りっけん620ちょうだい")
+        self.assertEqual(lines[0]["normalized"], "りっけん620ちょうだい")
+        self.assertEqual(lines[1]["reading"], "らっと1つを")
+        self.assertEqual(lines[1]["normalized"], "らっと1つを")
+
 
 class TestFetchUtaTenHtml(unittest.TestCase):
     def test_rejects_non_lyric_detail_url(self) -> None:

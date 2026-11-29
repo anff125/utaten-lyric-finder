@@ -167,8 +167,8 @@ class ExperimentConfig:
     best_of: int = 5
     without_timestamps: bool = False
     bandpass: bool = False
-    block_seconds: float = 4.0
-    step_seconds: float = 2.0
+    block_seconds: float = 3.0
+    step_seconds: float = 1.5
     strategy: str = "beam_pos_prior"
     asr_filter: bool = True
 
@@ -221,7 +221,7 @@ def _default_experiment_label(cfg: ExperimentConfig) -> str:
         parts.append("nots")
     if cfg.bandpass:
         parts.append("bp")
-    if abs(cfg.block_seconds - 4.0) > 1e-6 or abs(cfg.step_seconds - 2.0) > 1e-6:
+    if abs(cfg.block_seconds - 3.0) > 1e-6 or abs(cfg.step_seconds - 1.5) > 1e-6:
         parts.append(f"w{cfg.block_seconds:g}/{cfg.step_seconds:g}")
     return "_".join(parts)
 
@@ -1822,14 +1822,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--block-seconds",
         type=float,
-        default=4.0,
-        help="Sliding window block duration in seconds (default: 4.0).",
+        default=3.0,
+        help="Sliding window block duration in seconds (default: 3.0).",
     )
     parser.add_argument(
         "--step-seconds",
         type=float,
-        default=2.0,
-        help="Sliding window step duration in seconds (default: 2.0).",
+        default=1.5,
+        help="Sliding window step duration in seconds (default: 1.5).",
     )
     parser.add_argument(
         "--strategy",

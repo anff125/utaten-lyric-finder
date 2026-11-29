@@ -1197,8 +1197,11 @@ class TestAsrDecodingAndDecoupling(unittest.TestCase):
             wav_files = list(rec_dir.glob("*.wav"))
             self.assertEqual(len(wav_files), 1)
             with wave.open(str(wav_files[0]), "rb") as wf:
-                # 6+ steps * 2s * 16000Hz -> uninterrupted WAV recording far exceeding 2 steps.
-                self.assertGreaterEqual(wf.getnframes(), 6 * 32000)
+                # 6+ steps * step_seconds * 16000Hz -> uninterrupted WAV recording far exceeding 2 steps.
+                min_expected_frames = 6 * int(
+                    (config.ASR_BLOCK_SECONDS / 2) * config.ASR_SAMPLE_RATE
+                )
+                self.assertGreaterEqual(wf.getnframes(), min_expected_frames)
 
 
 if __name__ == "__main__":

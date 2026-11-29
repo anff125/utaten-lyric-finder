@@ -33,6 +33,8 @@ from utaten_finder.lyrics.matching import (  # noqa: E402
 from utaten_finder.lyrics.phonology import (  # noqa: E402
     ContinuousLyricsTimeline,
     collapse_japanese_long_vowels,
+    english_to_hiragana_approx,
+    normalize_japanese_numbers,
     normalize_singing_phonology,
     score_similarity_weighted_detailed,
     weighted_indel_ratio,
@@ -536,6 +538,99 @@ class TestSingingPhonologyAndWeightedDistance(unittest.TestCase):
         )
         # Standalone を symmetry in o-column long vowel collapsing
         self.assertEqual(collapse_japanese_long_vowels("をうおを"), "を")
+
+    def test_normalize_japanese_numbers_and_counters(self) -> None:
+        self.assertEqual(normalize_japanese_numbers("１９万も"), "じゅうきゅう万も")
+        self.assertEqual(normalize_japanese_numbers("38℃の体温"), "さんじゅうはちどの体温")
+        self.assertEqual(normalize_japanese_numbers("1人の貴方"), "ひとりの貴方")
+        self.assertEqual(normalize_japanese_numbers("2人でちぎった"), "ふたりでちぎった")
+        self.assertEqual(normalize_japanese_numbers("2ひとだろうか"), "ふたりだろうか")
+        self.assertEqual(normalize_japanese_numbers("2にんで"), "ふたりで")
+        self.assertEqual(normalize_japanese_numbers("ラット１つを"), "ラットひとつを")
+        self.assertEqual(normalize_japanese_numbers("4時44分"), "よじよんじゅうよん分")
+        self.assertEqual(normalize_japanese_numbers("9時前"), "くじ前")
+        self.assertEqual(normalize_japanese_numbers("1回言った"), "いっかい言った")
+        self.assertEqual(normalize_japanese_numbers("1ヶ月"), "いっかげつ")
+        self.assertEqual(normalize_japanese_numbers("1000年"), "せん年")
+        self.assertEqual(normalize_japanese_numbers("60000円"), "ろくまん円")
+        self.assertEqual(normalize_japanese_numbers("12345"), "いちにさんよんご")
+
+    def test_english_to_hiragana_approx_and_mixed_engine_matching(self) -> None:
+        # Lexicon & contractions
+        self.assertEqual(
+            english_to_hiragana_approx('"Why don\'t you come back to me?"'),
+            '"ほわい どんと ゆー かむ ばっく とぅ みー?"',
+        )
+        # Concatenated English tokens
+        self.assertEqual(
+            english_to_hiragana_approx("Until morning"),
+            "あんてぃる もーにんぐ",
+        )
+        self.assertEqual(
+            english_to_hiragana_approx("untilmorning"),
+            "あんてぃるもーにんぐ",
+        )
+        # Pure Japanese Romaji
+        self.assertEqual(
+            english_to_hiragana_approx("Tokimekiで光る魔法"),
+            "ときめきで光る魔法",
+        )
+        # Vocalizations preserved so short-line guards and vowel collapse stay safe
+        self.assertEqual(english_to_hiragana_approx("HU HU HU"), "hu hu hu")
+        self.assertEqual(english_to_hiragana_approx("Oh Oh Oh"), "oh oh oh")
+        # Unknown word grapheme fallback (pure hiragana, no leftover ASCII)
+        fallback_hira = english_to_hiragana_approx("superfast")
+        self.assertTrue(fallback_hira)
+        self.assertRegex(fallback_hira, r"^[\u3041-\u309fー]+$")
+
+        # End-to-end LyricSyncEngine matching: katakana ASR vs English/numeric lyrics
+        clock = _FakeClock(100.0)
+        engine = LyricSyncEngine(clock=clock, emit_events=False)
+        engine.reset_with_lyrics(
+            [
+                {
+                    "index": 0,
+                    "original": "Until morningまだ醒めないで",
+                    "reading": "Until morningまださめないで",
+                    "normalized": "untilmorningまださめないで",
+                    "ruby_html": "Until morningまだ<ruby>醒<rt>さ</rt></ruby>めないで",
+                    "stanza_break": False,
+                },
+                {
+                    "index": 1,
+                    "original": "４時４４分まわったら",
+                    "reading": "4じ44ふんまわったら",
+                    "normalized": "4じ44ふんまわったら",
+                    "ruby_html": "4時44分まわったら",
+                    "stanza_break": False,
+                },
+                {
+                    "index": 2,
+                    "original": "僕たちはまだ2人だろうか",
+                    "reading": "ぼくたちはまだ2ひとだろうか",
+                    "normalized": "ぼくたちはまだ2ひとだろうか",
+                    "ruby_html": "僕たちはまだ2人だろうか",
+                    "stanza_break": False,
+                },
+            ]
+        )
+
+        m0 = engine.process_recognized_text("アンティルモーニングまだ覚めないで")
+        self.assertIsNotNone(m0)
+        assert m0 is not None
+        self.assertEqual(m0["matched_index"], 0)
+
+        clock.now += 3.0
+        m1 = engine.process_recognized_text("4時44分まわったら")
+        self.assertIsNotNone(m1)
+        assert m1 is not None
+        self.assertEqual(m1["matched_index"], 1)
+
+        clock.now += 3.0
+        m2 = engine.process_recognized_text("僕たちはまだ二人だろうか")
+        self.assertIsNotNone(m2)
+        assert m2 is not None
+        self.assertEqual(m2["matched_index"], 2)
 
     def test_weighted_indel_calibration_and_dakuten_tolerance(self) -> None:
         pairs = [

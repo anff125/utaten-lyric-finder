@@ -73,6 +73,8 @@ _BASELINE_PARAM_CASTERS: dict[str, tuple[str, Any]] = {
     "phono_particles": ("phono_particles", _parse_bool),
     "phono_long": ("phono_long_vowels", _parse_bool),
     "phono_sokuon": ("phono_drop_sokuon", _parse_bool),
+    "phono_numbers": ("phono_numbers", _parse_bool),
+    "phono_english": ("phono_english", _parse_bool),
     "weighted_dakuten": ("weighted_dakuten", _parse_bool),
     "dakuten_cost": ("dakuten_cost", float),
     "pair": ("adjacent_pair", _parse_bool),
@@ -309,6 +311,12 @@ class BaselineStrategy(ReplayStrategy):
             ),
             "phono_drop_sokuon": bool(
                 self._resolve_param("phono_drop_sokuon", matcher_cfg, True)
+            ),
+            "phono_numbers": bool(
+                self._resolve_param("phono_numbers", matcher_cfg, True)
+            ),
+            "phono_english": bool(
+                self._resolve_param("phono_english", matcher_cfg, True)
             ),
             "weighted_dakuten": bool(
                 self._resolve_param("weighted_dakuten", matcher_cfg, False)
