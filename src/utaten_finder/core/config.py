@@ -74,7 +74,7 @@ ASR_VOCAL_BANDPASS_ENABLED = False
 ASR_VOCAL_BANDPASS_LOW_HZ = 80.0
 ASR_VOCAL_BANDPASS_HIGH_HZ = 7600.0
 ASR_RECORD_WAV_ENABLED = False
-ASR_RECORD_WAV_MAX_FILES = 20
+ASR_RECORD_WAV_MAX_FILES = 0
 
 
 def is_distilled_asr_model(model_name: str | None = None) -> bool:
@@ -100,7 +100,7 @@ DEBUG_POLLING = False
 DEBUG_RECOGNITION = False
 DEBUG = False
 MATCH_TRACE_ENABLED = False
-MATCH_TRACE_MAX_FILES = 50
+MATCH_TRACE_MAX_FILES = 0
 # 支援: spotify / system_media
 AUDIO_SOURCE_MODE = "spotify"
 # 當音源為 spotify 時，是否只錄製 Spotify 程序的獨立音訊 (Windows 11 Process Loopback)
