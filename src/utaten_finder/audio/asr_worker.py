@@ -199,7 +199,7 @@ class AsrWavRecorder:
     def _resolve_max_files(self) -> int:
         if self._max_files is not None:
             return int(self._max_files)
-        return int(getattr(config, "ASR_RECORD_WAV_MAX_FILES", 20))
+        return int(getattr(config, "ASR_RECORD_WAV_MAX_FILES", 0))
 
     def _prune_old_files_locked(self, rec_dir: Path) -> None:
         max_files = self._resolve_max_files()

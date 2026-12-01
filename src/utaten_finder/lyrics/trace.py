@@ -147,7 +147,7 @@ class MatchTraceRecorder:
     def _resolve_max_files(self) -> int:
         if self._max_files is not None:
             return int(self._max_files)
-        return int(getattr(config, "MATCH_TRACE_MAX_FILES", 50))
+        return int(getattr(config, "MATCH_TRACE_MAX_FILES", 0))
 
     def _build_session_slug(self, track_meta: dict[str, Any]) -> str:
         artist = str(
