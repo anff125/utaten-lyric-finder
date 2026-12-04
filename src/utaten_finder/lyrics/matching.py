@@ -938,6 +938,14 @@ class LyricSyncEngine:
         seek_rewind_threshold_ms: int = 3500,
         seek_forward_threshold_ms: int = 12000,
         seek_window_ratio_radius: float = 0.35,
+        lag_reanchor_enabled: bool = True,
+        lag_reanchor_stall_seconds: float = 10.0,
+        lag_reanchor_min_ratio_lag: float = 0.15,
+        lag_reanchor_window_radius: float = 0.25,
+        lag_reanchor_min_sim: float = 0.82,
+        lag_reanchor_min_chars: int = 6,
+        lag_reanchor_no_playback_stall_seconds: float = 18.0,
+        lag_reanchor_no_playback_max_extra_lines: int = 24,
         emit_events: bool = True,
     ) -> None:
         if display_mode not in _VALID_DISPLAY_MODES:
@@ -1041,6 +1049,26 @@ class LyricSyncEngine:
         self._seek_forward_threshold_ms = max(1000, int(seek_forward_threshold_ms))
         self._seek_window_ratio_radius = max(
             0.05, min(1.0, float(seek_window_ratio_radius))
+        )
+        self._lag_reanchor_enabled = bool(lag_reanchor_enabled)
+        self._lag_reanchor_stall_seconds = max(
+            1.0, float(lag_reanchor_stall_seconds)
+        )
+        self._lag_reanchor_min_ratio_lag = max(
+            0.0, min(1.0, float(lag_reanchor_min_ratio_lag))
+        )
+        self._lag_reanchor_window_radius = max(
+            0.05, min(1.0, float(lag_reanchor_window_radius))
+        )
+        self._lag_reanchor_min_sim = max(
+            0.5, min(1.0, float(lag_reanchor_min_sim))
+        )
+        self._lag_reanchor_min_chars = max(1, int(lag_reanchor_min_chars))
+        self._lag_reanchor_no_playback_stall_seconds = max(
+            1.0, float(lag_reanchor_no_playback_stall_seconds)
+        )
+        self._lag_reanchor_no_playback_max_extra_lines = max(
+            1, int(lag_reanchor_no_playback_max_extra_lines)
         )
         self._lyrics_corpus = ""
         self._track_slug = ""
@@ -1205,6 +1233,14 @@ class LyricSyncEngine:
             "seek_rewind_threshold_ms": self._seek_rewind_threshold_ms,
             "seek_forward_threshold_ms": self._seek_forward_threshold_ms,
             "seek_window_ratio_radius": self._seek_window_ratio_radius,
+            "lag_reanchor_enabled": self._lag_reanchor_enabled,
+            "lag_reanchor_stall_seconds": self._lag_reanchor_stall_seconds,
+            "lag_reanchor_min_ratio_lag": self._lag_reanchor_min_ratio_lag,
+            "lag_reanchor_window_radius": self._lag_reanchor_window_radius,
+            "lag_reanchor_min_sim": self._lag_reanchor_min_sim,
+            "lag_reanchor_min_chars": self._lag_reanchor_min_chars,
+            "lag_reanchor_no_playback_stall_seconds": self._lag_reanchor_no_playback_stall_seconds,
+            "lag_reanchor_no_playback_max_extra_lines": self._lag_reanchor_no_playback_max_extra_lines,
         }
 
     def _clear_seek_state_locked(self) -> None:
@@ -1387,6 +1423,73 @@ class LyricSyncEngine:
         start_line = max(0, min(n_lines - 1, start_line))
         end_line = max(start_line, min(n_lines - 1, end_line))
         return (start_line, end_line)
+
+    def _compute_lag_reanchor_window_locked(
+        self,
+        elapsed_since_success: float,
+        playback_ratio: float | None,
+        recovery_lookahead: int,
+    ) -> tuple[int, int] | None:
+        if not self._lag_reanchor_enabled or not self._lyrics:
+            return None
+        n_lines = len(self._lyrics)
+        p2_end = min(
+            n_lines - 1,
+            (self._current_index + recovery_lookahead)
+            if self._current_index >= 0
+            else (recovery_lookahead - 1),
+        )
+        if p2_end >= n_lines - 1:
+            return None
+
+        if playback_ratio is not None:
+            if elapsed_since_success < self._lag_reanchor_stall_seconds:
+                return None
+            cur_ratio = (
+                self._timeline.line_center_ratio(self._current_index)
+                if self._current_index >= 0
+                else 0.0
+            )
+            est_line = self._timeline.line_for_ratio(playback_ratio)
+            if (
+                est_line <= p2_end
+                and (playback_ratio - cur_ratio) < self._lag_reanchor_min_ratio_lag
+            ):
+                return None
+            low_r = max(0.0, playback_ratio - self._lag_reanchor_window_radius)
+            high_r = min(1.0, playback_ratio + self._lag_reanchor_window_radius)
+            p3_start = max(
+                p2_end + 1,
+                min(self._timeline.line_for_ratio(low_r), max(0, est_line - 8)),
+            )
+            p3_end = min(
+                n_lines - 1,
+                max(
+                    self._timeline.line_for_ratio(high_r),
+                    min(n_lines - 1, est_line + 8),
+                ),
+            )
+            return (p3_start, p3_end) if p3_start <= p3_end else None
+
+        if elapsed_since_success < self._lag_reanchor_no_playback_stall_seconds:
+            return None
+        extra_lines = min(
+            self._lag_reanchor_no_playback_max_extra_lines,
+            max(
+                4,
+                int(
+                    (
+                        elapsed_since_success
+                        - self._lag_reanchor_no_playback_stall_seconds
+                    )
+                    / 2.0
+                )
+                + 4,
+            ),
+        )
+        p3_start = p2_end + 1
+        p3_end = min(n_lines - 1, p2_end + extra_lines)
+        return (p3_start, p3_end) if p3_start <= p3_end else None
 
     def _apply_playback_seek_locked(
         self,
@@ -2085,6 +2188,7 @@ class LyricSyncEngine:
             "phase1_lookahead_lines": None,
             "phase1_range": None,
             "phase2_range": None,
+            "phase3_range": None,
             "candidates": [],
             "decision": decision,
             "matched_index": None,
@@ -2097,6 +2201,7 @@ class LyricSyncEngine:
             "alignment": None,
             "seek_detected": None,
             "seek_reanchored": False,
+            "lag_reanchored": False,
             "current_index_after": current_index,
         }
 
@@ -2394,6 +2499,7 @@ class LyricSyncEngine:
         alignment_info: dict[str, Any] | None,
         build_trace: bool,
         step_trace: dict[str, Any],
+        is_lag_reanchor: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         target_original = self._lyrics[best_index]["original"]
         target_normalized = self._lyrics[best_index]["normalized"]
@@ -2440,15 +2546,19 @@ class LyricSyncEngine:
         self._buffer_start_at = now if retained_tail else None
 
         if build_trace:
-            step_trace["decision"] = (
-                "matched_phase2_recovery" if is_recovery else "matched_phase1"
-            )
+            if is_lag_reanchor:
+                step_trace["decision"] = "matched_phase3_reanchor"
+            elif is_recovery:
+                step_trace["decision"] = "matched_phase2_recovery"
+            else:
+                step_trace["decision"] = "matched_phase1"
             step_trace["matched_index"] = best_index
             step_trace["display_index"] = next_display_index
             step_trace["retained_tail"] = retained_tail
             step_trace["early_display_hold"] = early_display_hold
             step_trace["alignment"] = alignment_info
             step_trace["seek_reanchored"] = seek_reanchored
+            step_trace["lag_reanchored"] = bool(is_lag_reanchor)
             step_trace["current_index_after"] = self._current_index
 
         match_payload = {
@@ -2463,6 +2573,7 @@ class LyricSyncEngine:
             "retained_tail": retained_tail,
             "early_display_hold": early_display_hold,
             "seek_reanchored": seek_reanchored,
+            "lag_reanchored": bool(is_lag_reanchor),
         }
         return match_payload, step_trace
 
@@ -2474,13 +2585,18 @@ class LyricSyncEngine:
             or self._position_prior_enabled
             or self._seek_detection_enabled
             or self._seek_reanchor_active
+            or self._lag_reanchor_enabled
         )
         playback = (
             self._snapshot_playback_progress_locked(now) if need_playback else {}
         )
         playback_ratio = (
             self._current_playback_ratio_locked(playback)
-            if (self._position_prior_enabled or self._seek_reanchor_active)
+            if (
+                self._position_prior_enabled
+                or self._seek_reanchor_active
+                or self._lag_reanchor_enabled
+            )
             else None
         )
         seek_event = self._pending_seek_event
@@ -2786,6 +2902,84 @@ class LyricSyncEngine:
                         best_details = None
                         is_recovery = True
 
+        # 階段三：播放進度落後重錨定機制 (Lag Re-anchor)
+        is_lag_reanchor = False
+        phase3_range: list[int] | None = None
+        if not seek_active and best_passed_index is None and not is_recovery:
+            p3_bounds = self._compute_lag_reanchor_window_locked(
+                elapsed_since_success, playback_ratio, recovery_lookahead
+            )
+            if p3_bounds is not None:
+                phase3_range = [p3_bounds[0], p3_bounds[1]]
+                req_sim = (
+                    self._lag_reanchor_min_sim
+                    if playback_ratio is not None
+                    else max(self._lag_reanchor_min_sim, 0.85)
+                )
+                for idx in range(p3_bounds[0], p3_bounds[1] + 1):
+                    target_key = self._match_keys[idx]
+                    details = self._score_line_detailed(
+                        buffer_after_trim, target_key
+                    )
+                    raw_score = float(details["final_score"])
+                    matched_dest_len = int(details["dest_end"]) - int(
+                        details["dest_start"]
+                    )
+                    allowed = (
+                        len(target_key) >= self._lag_reanchor_min_chars
+                        and matched_dest_len >= self._lag_reanchor_min_chars
+                    )
+                    is_repeated = self._is_repeated_candidate_locked(
+                        idx, target_key
+                    )
+                    prior_factor = self._compute_position_prior_locked(
+                        idx,
+                        playback_ratio,
+                        is_repeated=is_repeated,
+                        is_immediate_next=False,
+                        in_recovery=True,
+                        seek_active=(playback_ratio is not None),
+                    )
+                    score = raw_score * prior_factor
+                    if build_trace:
+                        candidates.append(
+                            {
+                                "index": idx,
+                                "phase": 3,
+                                "target_normalized": self._lyrics[idx][
+                                    "normalized"
+                                ],
+                                "coverage": round(details["coverage"], 4),
+                                "raw_partial_score": round(
+                                    details["raw_partial_score"], 4
+                                ),
+                                "partial_score": round(
+                                    details["partial_score"], 4
+                                ),
+                                "ratio_score": round(
+                                    details["ratio_score"], 4
+                                ),
+                                "raw_sim": round(raw_score, 4),
+                                "position_prior": round(prior_factor, 4),
+                                "score": round(score, 4),
+                                "effective_threshold": round(req_sim, 4),
+                                "allowed": allowed,
+                                "src_end": int(details["src_end"]),
+                                "dest_end": int(details["dest_end"]),
+                            }
+                        )
+                    if (
+                        allowed
+                        and score >= req_sim
+                        and (not is_lag_reanchor or score > best_score)
+                    ):
+                        best_score = score
+                        best_index = idx
+                        best_threshold = req_sim
+                        best_details = details
+                        is_recovery = True
+                        is_lag_reanchor = True
+
         threshold_to_pass = (
             best_threshold if best_index is not None else phase1_threshold
         )
@@ -2807,6 +3001,7 @@ class LyricSyncEngine:
             step_trace["phase1_lookahead_lines"] = phase1_lookahead_lines
             step_trace["phase1_range"] = [start_index, end_index_phase1]
             step_trace["phase2_range"] = phase2_range
+            step_trace["phase3_range"] = phase3_range
             step_trace["candidates"] = candidates
             step_trace["threshold"] = round(threshold_to_pass, 4)
             step_trace["best_score"] = (
@@ -2873,6 +3068,7 @@ class LyricSyncEngine:
             alignment_info=alignment_info,
             build_trace=build_trace,
             step_trace=step_trace,
+            is_lag_reanchor=is_lag_reanchor,
         )
 
     def _evaluate_beam_locked(
@@ -3006,6 +3202,12 @@ class LyricSyncEngine:
         candidates: list[dict[str, Any]] = []
         seen_cand_keys: set[tuple[int, int, bool]] = set()
         best_seen_sim: float | None = None
+        global_max_target = min(
+            n_lines - 1,
+            (self._current_index + recovery_lookahead)
+            if self._current_index >= 0
+            else (recovery_lookahead - 1),
+        )
 
         for h in self._beam:
             h_line = h.last_line
@@ -3040,10 +3242,14 @@ class LyricSyncEngine:
                         if h_p1_la >= max_lookahead
                         else max_p1_line
                     )
+                max_target_line = min(max_target_line, global_max_target)
+                max_p1_line = min(max_p1_line, max_target_line)
 
                 win_start = max(0, h.pos - self._beam_back_slack)
                 win_end = line_ends[max_target_line] if n_lines > 0 else 0
                 first_target_line = max(0, h_line + 1)
+                if h_line >= max_target_line and win_end <= win_start:
+                    continue
 
             if win_end <= win_start:
                 continue
@@ -3345,6 +3551,8 @@ class LyricSyncEngine:
         win_qe = 0
         win_q_text = ""
         src_consume = 0
+        win_lag_reanchor = False
+        phase3_range: list[int] | None = None
 
         if best_ev is not None:
             (
@@ -3407,6 +3615,181 @@ class LyricSyncEngine:
                     win_qe = src_consume
                     win_q_text = q_text
 
+        if not seek_active and not matched_emit:
+            p3_bounds = self._compute_lag_reanchor_window_locked(
+                elapsed_since_success, playback_ratio, recovery_lookahead
+            )
+            if p3_bounds is not None:
+                phase3_range = [p3_bounds[0], p3_bounds[1]]
+                p3_win_start = line_starts[p3_bounds[0]] if n_lines > 0 else 0
+                p3_win_end = line_ends[p3_bounds[1]] if n_lines > 0 else 0
+                if p3_win_end > p3_win_start:
+                    p3_window = full_text[p3_win_start:p3_win_end]
+                    req_sim = (
+                        self._lag_reanchor_min_sim
+                        if playback_ratio is not None
+                        else max(self._lag_reanchor_min_sim, 0.85)
+                    )
+                    p3_best: tuple[Any, ...] | None = None
+                    p3_best_rank: tuple[float, float] = (-1.0, -1.0)
+                    for q_text, is_fresh_q, fresh_start in queries:
+                        if len(q_text) < 2:
+                            continue
+                        peaks = smith_waterman_local_peaks(
+                            q_text,
+                            p3_window,
+                            dakuten_score=self._beam_dakuten_score,
+                            min_raw_score=6.0,
+                            top_k=12,
+                        )
+                        for peak in peaks:
+                            g_s = p3_win_start + peak.ref_start
+                            g_e = p3_win_start + peak.ref_end
+                            if g_e <= g_s:
+                                continue
+                            matched_r_len = g_e - g_s
+                            end_line = char_to_line[g_e - 1]
+                            start_line = char_to_line[g_s]
+
+                            if not is_fresh_q:
+                                fresh_used = peak.q_end - max(
+                                    peak.q_start, fresh_start
+                                )
+                                if fresh_used < min(
+                                    2, len(match_recognized)
+                                ) or (
+                                    len(q_text) - peak.q_end
+                                    > max(3, len(match_recognized) // 2)
+                                ):
+                                    continue
+
+                            allowed = (
+                                matched_r_len >= self._lag_reanchor_min_chars
+                                and end_line >= p3_bounds[0]
+                                and end_line > self._current_index
+                            )
+                            is_repeated = self._is_repeated_candidate_locked(
+                                end_line, full_text[g_s:g_e]
+                            )
+                            cand_ratio = timeline.char_ratio(0.5 * (g_s + g_e))
+                            prior_factor = self._compute_position_prior_locked(
+                                end_line,
+                                playback_ratio,
+                                cand_ratio=cand_ratio,
+                                is_repeated=is_repeated,
+                                is_immediate_next=False,
+                                in_recovery=True,
+                                seek_active=(playback_ratio is not None),
+                            )
+                            weighted_sim = peak.local_sim * prior_factor
+
+                            if build_trace:
+                                cand_key = (end_line, 3, is_fresh_q)
+                                if cand_key not in seen_cand_keys:
+                                    seen_cand_keys.add(cand_key)
+                                    candidates.append(
+                                        {
+                                            "index": end_line,
+                                            "start_index": start_line,
+                                            "phase": 3,
+                                            "target_normalized": self._lyrics[
+                                                end_line
+                                            ]["normalized"],
+                                            "coverage": round(
+                                                timeline.line_progress(
+                                                    end_line, g_e
+                                                ),
+                                                4,
+                                            ),
+                                            "raw_score": round(
+                                                peak.raw_score, 4
+                                            ),
+                                            "raw_sim": round(
+                                                peak.local_sim, 4
+                                            ),
+                                            "position_prior": round(
+                                                prior_factor, 4
+                                            ),
+                                            "score": round(weighted_sim, 4),
+                                            "effective_threshold": round(
+                                                req_sim, 4
+                                            ),
+                                            "allowed": allowed,
+                                            "span": [g_s, g_e],
+                                            "q_span": [
+                                                peak.q_start,
+                                                peak.q_end,
+                                            ],
+                                        }
+                                    )
+
+                            if allowed:
+                                if (
+                                    best_seen_sim is None
+                                    or weighted_sim > best_seen_sim
+                                ):
+                                    best_seen_sim = weighted_sim
+                                if weighted_sim >= req_sim:
+                                    rank = (
+                                        peak.raw_score * weighted_sim,
+                                        weighted_sim,
+                                    )
+                                    if rank > p3_best_rank:
+                                        p3_best_rank = rank
+                                        p3_best = (
+                                            weighted_sim,
+                                            g_s,
+                                            g_e,
+                                            start_line,
+                                            end_line,
+                                            q_text,
+                                            peak.q_start,
+                                            peak.q_end,
+                                        )
+
+                    if p3_best is not None:
+                        (
+                            p3_sim,
+                            g_s,
+                            g_e,
+                            start_line,
+                            end_line,
+                            q_text,
+                            qs,
+                            qe,
+                        ) = p3_best
+                        eff_end_line = end_line
+                        entered_chars = g_e - line_starts[eff_end_line]
+                        end_line_len = timeline.line_length(eff_end_line)
+                        if (
+                            eff_end_line > start_line
+                            and entered_chars < min(3, end_line_len)
+                        ):
+                            eff_end_line -= 1
+                            g_e = line_ends[eff_end_line]
+
+                        if eff_end_line > self._current_index:
+                            emit_line = eff_end_line
+                            src_consume = qe
+                            win_ge = g_e
+                            self._beam = [
+                                _BeamHypothesis(
+                                    pos=win_ge,
+                                    score=0.0,
+                                    last_adv_time=now,
+                                    last_line=emit_line,
+                                )
+                            ]
+                            matched_emit = True
+                            win_sim = p3_sim
+                            win_thresh = req_sim
+                            win_recovery = True
+                            win_lag_reanchor = True
+                            win_gs = g_s
+                            win_qs = qs
+                            win_qe = src_consume
+                            win_q_text = q_text
+
         step_trace: dict[str, Any] = {}
         if build_trace:
             step_trace = self._make_step_trace(
@@ -3424,6 +3807,7 @@ class LyricSyncEngine:
             step_trace["phase1_lookahead_lines"] = phase1_lookahead_lines
             step_trace["phase1_range"] = [start_index, end_index_phase1]
             step_trace["phase2_range"] = phase2_range
+            step_trace["phase3_range"] = phase3_range
             step_trace["candidates"] = candidates
             step_trace["threshold"] = round(win_thresh, 4)
             step_trace["best_score"] = (
@@ -3482,6 +3866,7 @@ class LyricSyncEngine:
             alignment_info=alignment_info,
             build_trace=build_trace,
             step_trace=step_trace,
+            is_lag_reanchor=win_lag_reanchor,
         )
 
     def _evaluate_locked(

@@ -113,6 +113,13 @@ _BASELINE_PARAM_CASTERS: dict[str, tuple[str, Any]] = {
     "seek_rewind_ms": ("seek_rewind_threshold_ms", int),
     "seek_forward_ms": ("seek_forward_threshold_ms", int),
     "seek_radius": ("seek_window_ratio_radius", float),
+    "lag_reanchor": ("lag_reanchor_enabled", _parse_bool),
+    "lag_stall_sec": ("lag_reanchor_stall_seconds", float),
+    "lag_min_ratio": ("lag_reanchor_min_ratio_lag", float),
+    "lag_radius": ("lag_reanchor_window_radius", float),
+    "lag_min_sim": ("lag_reanchor_min_sim", float),
+    "lag_min_chars": ("lag_reanchor_min_chars", int),
+    "lag_no_pb_sec": ("lag_reanchor_no_playback_stall_seconds", float),
 }
 
 
@@ -464,6 +471,40 @@ class BaselineStrategy(ReplayStrategy):
                     "seek_window_ratio_radius", matcher_cfg, 0.35
                 )
             ),
+            "lag_reanchor_enabled": bool(
+                self._resolve_param("lag_reanchor_enabled", matcher_cfg, False)
+            ),
+            "lag_reanchor_stall_seconds": float(
+                self._resolve_param(
+                    "lag_reanchor_stall_seconds", matcher_cfg, 10.0
+                )
+            ),
+            "lag_reanchor_min_ratio_lag": float(
+                self._resolve_param(
+                    "lag_reanchor_min_ratio_lag", matcher_cfg, 0.15
+                )
+            ),
+            "lag_reanchor_window_radius": float(
+                self._resolve_param(
+                    "lag_reanchor_window_radius", matcher_cfg, 0.25
+                )
+            ),
+            "lag_reanchor_min_sim": float(
+                self._resolve_param("lag_reanchor_min_sim", matcher_cfg, 0.82)
+            ),
+            "lag_reanchor_min_chars": int(
+                self._resolve_param("lag_reanchor_min_chars", matcher_cfg, 6)
+            ),
+            "lag_reanchor_no_playback_stall_seconds": float(
+                self._resolve_param(
+                    "lag_reanchor_no_playback_stall_seconds", matcher_cfg, 18.0
+                )
+            ),
+            "lag_reanchor_no_playback_max_extra_lines": int(
+                self._resolve_param(
+                    "lag_reanchor_no_playback_max_extra_lines", matcher_cfg, 24
+                )
+            ),
             "emit_events": False,
         }
         self._asr_filter_active = bool(engine_kwargs["asr_segment_filter"])
@@ -723,6 +764,7 @@ class BeamPosPriorStrategy(BeamAsrOptStrategy):
         "beam_prune_max_lag": 0,
         "beam_echo_weight": 0.20,
         "seek_detection_enabled": True,
+        "lag_reanchor_enabled": True,
     }
 
 
@@ -865,6 +907,7 @@ def replay_trace(
     non_empty_steps = 0
     matches_p1 = 0
     matches_p2 = 0
+    matches_p3 = 0
     sequential_advances = 0
     jump_advances = 0
     max_jump = 0
@@ -872,6 +915,7 @@ def replay_trace(
     tails_retained = 0
     early_display_holds = 0
     seek_reanchors = 0
+    lag_reanchors = 0
     rewind_advances = 0
 
     anchor_evals: list[dict[str, Any]] = []
@@ -918,7 +962,9 @@ def replay_trace(
                 matched_unique_lines.add(matched_idx)
                 match_scores.append(float(match_payload["score"]))
 
-                if decision == "matched_phase2_recovery":
+                if decision == "matched_phase3_reanchor":
+                    matches_p3 += 1
+                elif decision == "matched_phase2_recovery":
                     matches_p2 += 1
                 else:
                     matches_p1 += 1
@@ -929,6 +975,8 @@ def replay_trace(
                     early_display_holds += 1
                 if step_trace.get("seek_reanchored"):
                     seek_reanchors += 1
+                if step_trace.get("lag_reanchored"):
+                    lag_reanchors += 1
 
                 if prev_matched_index is not None:
                     delta = matched_idx - prev_matched_index
@@ -961,6 +1009,9 @@ def replay_trace(
                     "seek_detected": step_trace.get("seek_detected"),
                     "seek_reanchored": bool(
                         step_trace.get("seek_reanchored", False)
+                    ),
+                    "lag_reanchored": bool(
+                        step_trace.get("lag_reanchored", False)
                     ),
                     "pred_display_index": pred_display_index,
                     "recorded_decision": event.get("decision"),
@@ -1016,7 +1067,7 @@ def replay_trace(
     anchor_exact = sum(1 for err in abs_errors if err == 0)
     anchor_within_1 = sum(1 for err in abs_errors if err <= 1)
 
-    total_matches = matches_p1 + matches_p2
+    total_matches = matches_p1 + matches_p2 + matches_p3
     total_lines = len(lyrics)
     parity_applicable = not (anchor_mode == "eval" and len(abs_errors) > 0)
     live_parity_rate = (
@@ -1036,6 +1087,7 @@ def replay_trace(
         "non_empty_steps": non_empty_steps,
         "matches_p1": matches_p1,
         "matches_p2": matches_p2,
+        "matches_p3": matches_p3,
         "total_matches": total_matches,
         "unique_lines_matched": len(matched_unique_lines),
         "line_coverage": round(len(matched_unique_lines) / total_lines, 4)
@@ -1069,6 +1121,7 @@ def replay_trace(
         "tails_retained": tails_retained,
         "early_display_holds": early_display_holds,
         "seek_reanchors": seek_reanchors,
+        "lag_reanchors": lag_reanchors,
         "rewind_advances": rewind_advances,
         "_parity_steps": asr_steps if parity_applicable else 0,
         "_parity_matches": parity_matches if parity_applicable else 0,
@@ -1097,6 +1150,7 @@ def aggregate_summaries(
     non_empty_steps = sum(s["non_empty_steps"] for s in summaries)
     matches_p1 = sum(s["matches_p1"] for s in summaries)
     matches_p2 = sum(s["matches_p2"] for s in summaries)
+    matches_p3 = sum(s.get("matches_p3", 0) for s in summaries)
     seq_adv = sum(s["sequential_advances"] for s in summaries)
     jmp_adv = sum(s["jump_advances"] for s in summaries)
     total_transitions = seq_adv + jmp_adv
@@ -1122,7 +1176,8 @@ def aggregate_summaries(
         "non_empty_steps": non_empty_steps,
         "matches_p1": matches_p1,
         "matches_p2": matches_p2,
-        "total_matches": matches_p1 + matches_p2,
+        "matches_p3": matches_p3,
+        "total_matches": matches_p1 + matches_p2 + matches_p3,
         "unique_lines_matched": unique_matched,
         "line_coverage": round(unique_matched / total_lines, 4)
         if total_lines > 0
@@ -1157,6 +1212,7 @@ def aggregate_summaries(
             s.get("early_display_holds", 0) for s in summaries
         ),
         "seek_reanchors": sum(s.get("seek_reanchors", 0) for s in summaries),
+        "lag_reanchors": sum(s.get("lag_reanchors", 0) for s in summaries),
         "rewind_advances": sum(s.get("rewind_advances", 0) for s in summaries),
     }
 
@@ -1174,7 +1230,7 @@ def format_comparison_markdown(rows: list[dict[str, Any]]) -> str:
     headers = [
         "Strategy",
         "Steps (NonEmpty)",
-        "Matches (P1+P2)",
+        "Matches (P1+P2+P3)",
         "Line Cov",
         "Seq (+1)",
         "Jumps (>=2)",
@@ -1208,7 +1264,7 @@ def format_comparison_markdown(rows: list[dict[str, Any]]) -> str:
         cols = [
             f"`{row['strategy']}`",
             f"{row['asr_steps']} ({row['non_empty_steps']})",
-            f"{row['total_matches']} ({row['matches_p1']}+{row['matches_p2']})",
+            f"{row['total_matches']} ({row['matches_p1']}+{row['matches_p2']}+{row.get('matches_p3', 0)})",
             f"{row['unique_lines_matched']}/{row['total_lines']} ({_fmt_pct(row['line_coverage'])})",
             _fmt_pct(row["sequential_rate"]),
             str(row["jump_advances"]),
@@ -1228,7 +1284,7 @@ def format_comparison_table(rows: list[dict[str, Any]]) -> str:
     headers = [
         "Strategy",
         "Steps",
-        "P1+P2",
+        "P1+P2+P3",
         "LineCov",
         "Seq%",
         "Jump",
@@ -1260,7 +1316,7 @@ def format_comparison_table(rows: list[dict[str, Any]]) -> str:
             [
                 str(row["strategy"]),
                 f"{row['asr_steps']}({row['non_empty_steps']})",
-                f"{row['matches_p1']}+{row['matches_p2']}",
+                f"{row['matches_p1']}+{row['matches_p2']}+{row.get('matches_p3', 0)}",
                 f"{row['unique_lines_matched']}/{row['total_lines']} ({_fmt_pct(row['line_coverage'])})",
                 _fmt_pct(row["sequential_rate"]),
                 str(row["jump_advances"]),
@@ -1358,6 +1414,8 @@ def format_timeline(run: dict[str, Any]) -> str:
             )
         if item.get("seek_reanchored"):
             seek_parts.append("reanchored")
+        if item.get("lag_reanchored"):
+            seek_parts.append("lag_reanchored")
         seek_tag = f" [SEEK:{','.join(seek_parts)}]" if seek_parts else ""
 
         lines.append(
