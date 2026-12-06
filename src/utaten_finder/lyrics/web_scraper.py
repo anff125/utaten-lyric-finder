@@ -10,6 +10,8 @@ from bs4 import BeautifulSoup
 from ddgs import DDGS
 from rapidfuzz import fuzz
 
+from utaten_finder.lyrics import phonology
+
 try:
     from pykakasi import kakasi
 
@@ -127,6 +129,7 @@ def _to_phonetic_romaji(text):
     if not raw:
         return ""
     if re.search(r"[a-zA-Z]", raw):
+        raw = re.sub(r"(?i)\bgrand\s+prix\b", "ぐらんぷり", raw)
         raw = re.sub(r"(?i)\blove\b", "らぶ", raw)
         raw = re.sub(r"(?i)\bsong\b", "そんぐ", raw)
         raw = re.sub(r"(?i)\bbaby\b", "べいびー", raw)
@@ -252,6 +255,22 @@ def _extract_page_kana(soup):
     return re.sub(r"^(よみ|読み)\s*[：:]\s*", "", raw).strip()
 
 
+def _romaji_pairs_match(rom_a, rom_b, allow_fuzzy=False, fuzzy_min_len=6, fuzzy_ratio=88):
+    if not rom_a or not rom_b:
+        return False
+    if rom_a == rom_b and len(rom_a) >= 2:
+        return True
+    if min(len(rom_a), len(rom_b)) >= 4 and (rom_a in rom_b or rom_b in rom_a):
+        return True
+    if (
+        allow_fuzzy
+        and min(len(rom_a), len(rom_b)) >= fuzzy_min_len
+        and fuzz.ratio(rom_a, rom_b) >= fuzzy_ratio
+    ):
+        return True
+    return False
+
+
 def _is_text_or_phonetic_match(target_text, page_texts, allow_fuzzy_phonetic=False):
     target_variants = []
     for candidate in (target_text, extract_base_song_title(target_text)):
@@ -273,7 +292,16 @@ def _is_text_or_phonetic_match(target_text, page_texts, allow_fuzzy_phonetic=Fal
         t_norm = _normalize_compare_text(t_str)
         t_kata = _normalize_compare_text(jaconv.alphabet2kata(t_str.lower()))
         t_hira = _normalize_compare_text(_romaji_to_hiragana(t_str))
+        t_hira_full = _normalize_compare_text(_to_hiragana(t_str))
         t_rom = _to_phonetic_romaji(t_str)
+        t_has_ascii = bool(re.search(r"[a-zA-Z]", t_str))
+        if t_has_ascii:
+            t_eng_approx = phonology.english_to_hiragana_approx(t_str)
+            t_eng_hira = _normalize_compare_text(t_eng_approx)
+            t_eng_rom = _to_phonetic_romaji(t_eng_approx)
+        else:
+            t_eng_hira = ""
+            t_eng_rom = ""
 
         for p_str in valid_page_texts:
             p_norm = _normalize_compare_text(p_str)
@@ -287,20 +315,119 @@ def _is_text_or_phonetic_match(target_text, page_texts, allow_fuzzy_phonetic=Fal
             if t_hira and p_hira and (t_hira in p_hira or p_hira in t_hira):
                 return True
 
+            p_hira_full = _normalize_compare_text(_to_hiragana(p_str))
+            p_has_ascii = bool(re.search(r"[a-zA-Z]", p_str))
+            if p_has_ascii:
+                p_eng_approx = phonology.english_to_hiragana_approx(p_str)
+                p_eng_hira = _normalize_compare_text(p_eng_approx)
+                p_eng_rom = _to_phonetic_romaji(p_eng_approx)
+            else:
+                p_eng_hira = ""
+                p_eng_rom = ""
+
+            if t_eng_hira and p_hira_full:
+                if t_eng_hira == p_hira_full and len(t_eng_hira) >= 2:
+                    return True
+                if min(len(t_eng_hira), len(p_hira_full)) >= 4 and (
+                    t_eng_hira in p_hira_full or p_hira_full in t_eng_hira
+                ):
+                    return True
+
+            if t_hira_full and p_eng_hira:
+                if t_hira_full == p_eng_hira and len(t_hira_full) >= 2:
+                    return True
+                if min(len(t_hira_full), len(p_eng_hira)) >= 4 and (
+                    t_hira_full in p_eng_hira or p_eng_hira in t_hira_full
+                ):
+                    return True
+
             p_rom = _to_phonetic_romaji(p_str)
-            if t_rom and p_rom:
-                if t_rom == p_rom and len(t_rom) >= 2:
-                    return True
-                if min(len(t_rom), len(p_rom)) >= 4 and (
-                    t_rom in p_rom or p_rom in t_rom
+            if _romaji_pairs_match(
+                t_rom,
+                p_rom,
+                allow_fuzzy=allow_fuzzy_phonetic,
+                fuzzy_min_len=6,
+                fuzzy_ratio=88,
+            ):
+                return True
+
+            for a_rom, b_rom in (
+                (t_eng_rom, p_rom),
+                (t_rom, p_eng_rom),
+                (t_eng_rom, p_eng_rom),
+            ):
+                if _romaji_pairs_match(
+                    a_rom,
+                    b_rom,
+                    allow_fuzzy=allow_fuzzy_phonetic,
+                    fuzzy_min_len=5,
+                    fuzzy_ratio=84,
                 ):
                     return True
-                if (
-                    allow_fuzzy_phonetic
-                    and min(len(t_rom), len(p_rom)) >= 6
-                    and fuzz.ratio(t_rom, p_rom) >= 88
-                ):
-                    return True
+
+    return False
+
+
+def is_plausible_partial_match(
+    target_artist: str,
+    target_song: str,
+    page_artist: str,
+    page_title: str,
+    *,
+    artist_verified: bool = False,
+) -> bool:
+    """Guardrail for ``partial`` cache fallback to prevent unrelated cross-language bindings."""
+    if (
+        not page_artist
+        or not page_title
+        or page_artist == "未知歌手"
+        or page_title == "未知歌曲"
+    ):
+        return False
+
+    artist_ok = (
+        artist_verified
+        or not (target_artist or "").strip()
+        or _is_text_or_phonetic_match(
+            target_artist, [page_artist], allow_fuzzy_phonetic=True
+        )
+    )
+    if not artist_ok:
+        return False
+
+    if _is_text_or_phonetic_match(
+        target_song, [page_title], allow_fuzzy_phonetic=True
+    ):
+        return True
+
+    base_target = extract_base_song_title(target_song) or (target_song or "").strip()
+    base_page = extract_base_song_title(page_title) or (page_title or "").strip()
+
+    t_norm = _normalize_compare_text(base_target)
+    p_norm = _normalize_compare_text(base_page)
+    if min(len(t_norm), len(p_norm)) >= 2 and fuzz.ratio(t_norm, p_norm) >= 50:
+        return True
+
+    t_roms = [
+        r
+        for r in (
+            _to_phonetic_romaji(base_target),
+            _to_phonetic_romaji(phonology.english_to_hiragana_approx(base_target)),
+        )
+        if r
+    ]
+    p_roms = [
+        r
+        for r in (
+            _to_phonetic_romaji(base_page),
+            _to_phonetic_romaji(phonology.english_to_hiragana_approx(base_page)),
+        )
+        if r
+    ]
+    for tr in t_roms:
+        for pr in p_roms:
+            if min(len(tr), len(pr)) >= 3 and fuzz.ratio(tr, pr) >= 60:
+                return True
 
     return False
 
@@ -407,11 +534,17 @@ def _search_utaten_native(artist, song, is_testing=False):
     elif (song or "").strip():
         title_queries.append(song.strip())
 
-    # 若曲名主要為英數/羅馬字，加入平假名轉換與前綴查詢
+    # 若曲名主要為英數/羅馬字，加入平假名/片假名轉換與前綴查詢
     if base_song and re.search(r"[a-zA-Z]", base_song):
         hira_full = _romaji_to_hiragana(base_song)
         if hira_full and hira_full not in title_queries:
             title_queries.append(hira_full)
+        eng_hira = re.sub(r"\s+", "", phonology.english_to_hiragana_approx(base_song))
+        if eng_hira and eng_hira not in title_queries:
+            title_queries.append(eng_hira)
+        eng_kata = jaconv.hira2kata(eng_hira) if eng_hira else ""
+        if eng_kata and eng_kata not in title_queries:
+            title_queries.append(eng_kata)
         if len(hira_full) >= 3 and hira_full[:3] not in title_queries:
             title_queries.append(hira_full[:3])
 
@@ -422,11 +555,7 @@ def _search_utaten_native(artist, song, is_testing=False):
         if is_testing:
             print(f"🔎 UtaTen 站內搜尋: artist='{artist}', title='{t_query}'")
         rows = _fetch_utaten_search_links(artist_name=artist, title=t_query)
-        # 只有當查詢詞是完整曲名或完整平假名（非 3 字截斷前綴）時，才將第一筆結果作為 partial 備案
-        is_full_query = t_query in {base_song, (song or "").strip()}
         for link, row_title in rows[:5]:
-            if is_full_query and first_candidate_url is None:
-                first_candidate_url = link
             if link in checked_urls:
                 continue
             checked_urls.add(link)
@@ -440,11 +569,19 @@ def _search_utaten_native(artist, song, is_testing=False):
                 if is_testing:
                     print(f"  ✅ 站內驗證成功: {page_artist} - {page_title}")
                 return link, first_candidate_url
+            if first_candidate_url is None and is_plausible_partial_match(
+                artist, song, page_artist, page_title, artist_verified=bool(artist)
+            ):
+                first_candidate_url = link
 
     # 針對羅馬字與外來語混合曲名（例如 Tokyo Flash -> 東京フラッシュ），查詢歌手熱門曲目並以音韻分數篩選
     if artist and base_song and re.search(r"[a-zA-Z]", base_song):
         target_rom = _to_phonetic_romaji(base_song)
-        if len(target_rom) >= 4:
+        target_eng_rom = _to_phonetic_romaji(
+            phonology.english_to_hiragana_approx(base_song)
+        )
+        target_roms = [r for r in (target_rom, target_eng_rom) if r]
+        if max((len(r) for r in target_roms), default=0) >= 3:
             artist_rows = _fetch_utaten_search_links(
                 artist_name=artist, title="", sort="popular_sort_asc"
             )
@@ -456,12 +593,13 @@ def _search_utaten_native(artist, song, is_testing=False):
                 row_rom = _to_phonetic_romaji(row_base)
                 if not row_rom:
                     continue
-                score = fuzz.ratio(target_rom, row_rom)
-                if (
+                score = max(fuzz.ratio(t_r, row_rom) for t_r in target_roms)
+                if any(
                     score >= 75
-                    or target_rom in row_rom
-                    or row_rom in target_rom
-                    or (len(target_rom) >= 5 and row_rom[:4] == target_rom[:4])
+                    or t_r in row_rom
+                    or row_rom in t_r
+                    or (len(t_r) >= 5 and row_rom[:4] == t_r[:4])
+                    for t_r in target_roms
                 ):
                     scored_candidates.append((score, link, row_title))
 
@@ -477,6 +615,10 @@ def _search_utaten_native(artist, song, is_testing=False):
                     if is_testing:
                         print(f"  ✅ 站內驗證成功: {page_artist} - {page_title}")
                     return link, first_candidate_url
+                if first_candidate_url is None and is_plausible_partial_match(
+                    artist, song, page_artist, page_title, artist_verified=True
+                ):
+                    first_candidate_url = link
 
     return None, first_candidate_url
 
@@ -538,9 +680,6 @@ def search_utaten(artist, song, open_url_callback):
                                     print("  ⏭️ 跳過非單曲歌詞頁網址")
                                 continue
 
-                            if first_utaten_link is None:
-                                first_utaten_link = link
-
                             if link in checked_ddgs_urls:
                                 continue
                             checked_ddgs_urls.add(link)
@@ -560,6 +699,13 @@ def search_utaten(artist, song, open_url_callback):
                                     )
                                 break
                             else:
+                                if (
+                                    first_utaten_link is None
+                                    and is_plausible_partial_match(
+                                        artist, song, page_artist, page_title
+                                    )
+                                ):
+                                    first_utaten_link = link
                                 if is_testing:
                                     print(
                                         f"  ⏭️ 驗證失敗: 網頁內容為 {page_artist} - {page_title}，跳過。"
