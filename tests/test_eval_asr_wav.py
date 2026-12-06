@@ -555,5 +555,157 @@ class TestEndToEndCliWithMockedWhisper(unittest.TestCase):
             self.assertEqual(fake_mgr_resume.load_calls, [])
 
 
+class TestEvalMetricsStallAndLineTypes(unittest.TestCase):
+    def test_classify_and_compute_line_type_coverage(self) -> None:
+        lyrics = [
+            {"original": "夜空に咲く花火を見上げて", "normalized": "よぞらにさくはなびをみあげて"},
+            {"original": "Last Danceまで忘れないで", "normalized": "らすとだんすまでわすれないで"},
+            {"original": "全部", "normalized": "ぜんぶ"},
+            {"original": "(ここにいるよ)", "normalized": "ここにいるよ"},
+            {"original": "(You're my hero)", "normalized": "ゆあまいひーろー"},
+        ]
+        self.assertEqual(
+            eval_matching.classify_lyric_line(lyrics[0]),
+            {"jp": True, "en_mix": False, "short": False, "paren": False},
+        )
+        self.assertEqual(
+            eval_matching.classify_lyric_line(lyrics[1]),
+            {"jp": False, "en_mix": True, "short": False, "paren": False},
+        )
+        self.assertEqual(
+            eval_matching.classify_lyric_line(lyrics[2]),
+            {"jp": False, "en_mix": False, "short": True, "paren": False},
+        )
+        self.assertEqual(
+            eval_matching.classify_lyric_line(lyrics[3]),
+            {"jp": False, "en_mix": False, "short": False, "paren": True},
+        )
+        self.assertEqual(
+            eval_matching.classify_lyric_line(lyrics[4]),
+            {"jp": False, "en_mix": True, "short": False, "paren": True},
+        )
+
+        ltc = eval_matching.compute_line_type_coverage(lyrics, {0, 2, 4})
+        self.assertEqual(ltc["jp"], {"matched": 1, "total": 1, "rate": 1.0})
+        self.assertEqual(ltc["en_mix"], {"matched": 1, "total": 2, "rate": 0.5})
+        self.assertEqual(ltc["short"], {"matched": 1, "total": 1, "rate": 1.0})
+        self.assertEqual(ltc["paren"], {"matched": 1, "total": 2, "rate": 0.5})
+
+        agg_ltc = eval_matching.aggregate_line_type_coverage(
+            [{"line_type_coverage": ltc}, {"line_type_coverage": ltc}]
+        )
+        self.assertEqual(agg_ltc["en_mix"], {"matched": 2, "total": 4, "rate": 0.5})
+
+    def test_detect_track_stall_cases(self) -> None:
+        # Mid-song stall with >=8 remaining lines, >=25s trailing, >=5 non-empty steps, >=0.15 pb lag
+        self.assertTrue(
+            eval_matching.detect_track_stall(
+                total_lines=40,
+                matched_unique_lines={0, 1, 2, 3, 4},
+                last_match_elapsed_sec=20.0,
+                last_event_elapsed_sec=110.0,
+                trailing_non_empty_steps=12,
+                max_playback_ratio=0.95,
+            )
+        )
+        # Completed song near the end is not stalled even with outro instrumental/steps
+        self.assertFalse(
+            eval_matching.detect_track_stall(
+                total_lines=40,
+                matched_unique_lines=set(range(36)),
+                last_match_elapsed_sec=170.0,
+                last_event_elapsed_sec=205.0,
+                trailing_non_empty_steps=8,
+                max_playback_ratio=0.99,
+            )
+        )
+        # Early-truncated recording (stopped at pb_ratio=0.20 when lyrics at 5/40=0.125) is not stalled
+        self.assertFalse(
+            eval_matching.detect_track_stall(
+                total_lines=40,
+                matched_unique_lines={0, 1, 2, 3, 4},
+                last_match_elapsed_sec=15.0,
+                last_event_elapsed_sec=45.0,
+                trailing_non_empty_steps=6,
+                max_playback_ratio=0.20,
+            )
+        )
+
+    def test_tables_include_stalled_and_line_type_columns(self) -> None:
+        ltc = {
+            "jp": {"matched": 8, "total": 10, "rate": 0.8},
+            "en_mix": {"matched": 1, "total": 2, "rate": 0.5},
+            "short": {"matched": 2, "total": 4, "rate": 0.5},
+            "paren": {"matched": 0, "total": 1, "rate": 0.0},
+        }
+        matching_agg = {
+            "traces_count": 2,
+            "strategy": "beam_pos_prior",
+            "asr_steps": 20,
+            "non_empty_steps": 18,
+            "matches_p1": 10,
+            "matches_p2": 1,
+            "matches_p3": 1,
+            "total_matches": 12,
+            "unique_lines_matched": 11,
+            "total_lines": 17,
+            "line_coverage": 11 / 17,
+            "stalled_count": 1,
+            "line_type_coverage": ltc,
+            "sequential_rate": 0.9,
+            "jump_advances": 1,
+            "max_jump": 2,
+            "mean_match_score": 0.91,
+            "tails_retained": 2,
+            "early_display_holds": 1,
+            "anchors_total": 0,
+            "anchor_exact": 0,
+            "anchor_within_1": 0,
+            "anchor_mae": None,
+            "avg_infer_ms": 300.0,
+            "max_infer_ms": 600.0,
+            "infer_over_budget_count": 0,
+            "live_parity_rate": None,
+        }
+        for rendered in (
+            eval_matching.format_comparison_table([matching_agg]),
+            eval_matching.format_comparison_markdown([matching_agg]),
+        ):
+            for col in ("Stalled", "JP", "EN-Mix", "Short<=5", "Paren", "1/2", "80.0%", "50.0%", "0.0%"):
+                self.assertIn(col, rendered)
+
+        wav_agg = {
+            "songs_count": 2,
+            "experiment": "l3_auto",
+            "asr_steps": 20,
+            "non_empty_steps": 18,
+            "matches_p1": 10,
+            "matches_p2": 1,
+            "matches_p3": 1,
+            "total_matches": 12,
+            "unique_lines_matched": 11,
+            "total_lines": 17,
+            "line_coverage": 11 / 17,
+            "stalled_count": 1,
+            "line_type_coverage": ltc,
+            "sequential_rate": 0.9,
+            "jump_advances": 1,
+            "jump_4plus_count": 0,
+            "max_jump": 2,
+            "max_ahead_drift": 0.05,
+            "avg_max_ahead_drift": 0.03,
+            "mean_match_score": 0.91,
+            "avg_infer_ms": 300.0,
+            "max_infer_ms": 600.0,
+            "infer_over_2s_count": 0,
+        }
+        for rendered in (
+            eval_asr_wav.format_comparison_table([wav_agg], is_overall=True),
+            eval_asr_wav.format_comparison_markdown([wav_agg], is_overall=True),
+        ):
+            for col in ("Stalled", "JP", "EN-Mix", "Short<=5", "Paren", "1/2", "80.0%", "50.0%", "0.0%"):
+                self.assertIn(col, rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1037,6 +1037,7 @@ def evaluate_pair(
     filtered_empty_steps = 0
     matches_p1 = 0
     matches_p2 = 0
+    matches_p3 = 0
     sequential_advances = 0
     jump_advances = 0
     jump_4plus_count = 0
@@ -1047,6 +1048,10 @@ def evaluate_pair(
     infer_over_budget_count = 0
     prompt_echo_steps = 0
     prev_matched_index: int | None = None
+    last_match_elapsed_sec: float | None = None
+    last_event_elapsed_sec: float = 0.0
+    trailing_non_empty_steps = 0
+    max_playback_ratio: float | None = None
 
     timeline_rows: list[dict[str, Any]] = []
 
@@ -1180,20 +1185,30 @@ def evaluate_pair(
         matched_idx = step_trace.get("matched_index")
         display_idx = step_trace.get("display_index")
 
+        last_event_elapsed_sec = clock_sec
         pb_ratio: float | None = None
         if playback:
             est_ms = playback.get("estimated_progress_ms")
             dur_ms = playback.get("duration_ms")
             if est_ms is not None and dur_ms is not None and dur_ms > 0:
                 pb_ratio = min(1.0, max(0.0, float(est_ms) / float(dur_ms)))
+                max_playback_ratio = (
+                    pb_ratio
+                    if max_playback_ratio is None
+                    else max(max_playback_ratio, pb_ratio)
+                )
 
         step_ahead_drift: float | None = None
         if match_payload is not None and matched_idx is not None:
+            last_match_elapsed_sec = clock_sec
+            trailing_non_empty_steps = 0
             m_idx = int(matched_idx)
             matched_unique_lines.add(m_idx)
             match_scores.append(float(match_payload["score"]))
 
-            if decision == "matched_phase2_recovery":
+            if decision == "matched_phase3_reanchor":
+                matches_p3 += 1
+            elif decision == "matched_phase2_recovery":
                 matches_p2 += 1
             else:
                 matches_p1 += 1
@@ -1217,6 +1232,8 @@ def evaluate_pair(
                 ahead_drifts.append(step_ahead_drift)
                 if step_ahead_drift > 0.25:
                     severe_ahead_count += 1
+        elif result_text.strip():
+            trailing_non_empty_steps += 1
 
         timeline_rows.append(
             {
@@ -1240,13 +1257,24 @@ def evaluate_pair(
         trace_recorder.close_session("eval_completed", event_time=clock.now)
 
     total_lines = len(lyrics)
-    total_matches = matches_p1 + matches_p2
+    total_matches = matches_p1 + matches_p2 + matches_p3
     total_transitions = sequential_advances + jump_advances
     total_infer_sec = round(sum(infer_ms_values) / 1000.0, 2)
     rtf = (
         round(total_infer_sec / pair.wav_duration_sec, 4)
         if pair.wav_duration_sec > 0
         else None
+    )
+    stalled = eval_matching.detect_track_stall(
+        total_lines=total_lines,
+        matched_unique_lines=matched_unique_lines,
+        last_match_elapsed_sec=last_match_elapsed_sec,
+        last_event_elapsed_sec=last_event_elapsed_sec,
+        trailing_non_empty_steps=trailing_non_empty_steps,
+        max_playback_ratio=max_playback_ratio,
+    )
+    line_type_coverage = eval_matching.compute_line_type_coverage(
+        lyrics, matched_unique_lines
     )
 
     summary = {
@@ -1264,11 +1292,14 @@ def evaluate_pair(
         "prompt_echo_steps": prompt_echo_steps,
         "matches_p1": matches_p1,
         "matches_p2": matches_p2,
+        "matches_p3": matches_p3,
         "total_matches": total_matches,
         "unique_lines_matched": len(matched_unique_lines),
         "line_coverage": round(len(matched_unique_lines) / total_lines, 4)
         if total_lines > 0
         else 0.0,
+        "stalled": stalled,
+        "line_type_coverage": line_type_coverage,
         "sequential_advances": sequential_advances,
         "jump_advances": jump_advances,
         "jump_4plus_count": jump_4plus_count,
@@ -1314,6 +1345,7 @@ def aggregate_experiment_summaries(
     non_empty_steps = sum(s["non_empty_steps"] for s in summaries)
     matches_p1 = sum(s["matches_p1"] for s in summaries)
     matches_p2 = sum(s["matches_p2"] for s in summaries)
+    matches_p3 = sum(s.get("matches_p3", 0) for s in summaries)
     seq_adv = sum(s["sequential_advances"] for s in summaries)
     jmp_adv = sum(s["jump_advances"] for s in summaries)
     total_transitions = seq_adv + jmp_adv
@@ -1352,11 +1384,14 @@ def aggregate_experiment_summaries(
         "prompt_echo_steps": sum(s.get("prompt_echo_steps", 0) for s in summaries),
         "matches_p1": matches_p1,
         "matches_p2": matches_p2,
-        "total_matches": matches_p1 + matches_p2,
+        "matches_p3": matches_p3,
+        "total_matches": matches_p1 + matches_p2 + matches_p3,
         "unique_lines_matched": unique_matched,
         "line_coverage": round(unique_matched / total_lines, 4)
         if total_lines > 0
         else 0.0,
+        "stalled_count": sum(1 for s in summaries if s.get("stalled")),
+        "line_type_coverage": eval_matching.aggregate_line_type_coverage(summaries),
         "sequential_advances": seq_adv,
         "jump_advances": jmp_adv,
         "jump_4plus_count": sum(s.get("jump_4plus_count", 0) for s in summaries),
@@ -1421,8 +1456,13 @@ def format_comparison_table(
     headers = [
         "Experiment",
         "Steps(NonEmpty)",
-        "P1+P2",
+        "P1+P2+P3",
         "LineCov",
+        "Stalled",
+        "JP",
+        "EN-Mix",
+        "Short<=5",
+        "Paren",
         "Seq%",
         "Jump(>=4)",
         "MaxJ",
@@ -1444,8 +1484,10 @@ def format_comparison_table(
             [
                 str(row["experiment"]),
                 f"{row['asr_steps']} ({row['non_empty_steps']})",
-                f"{row['matches_p1']}+{row['matches_p2']}",
+                f"{row['matches_p1']}+{row['matches_p2']}+{row.get('matches_p3', 0)}",
                 f"{row['unique_lines_matched']}/{row['total_lines']} ({_fmt_pct(row['line_coverage'])})",
+                eval_matching.format_stalled_cell(row, count_key="songs_count"),
+                *eval_matching.format_line_type_cells(row),
                 _fmt_pct(row["sequential_rate"]),
                 jmp_str,
                 str(row["max_jump"]),
@@ -1476,8 +1518,13 @@ def format_comparison_markdown(
     headers = [
         "Experiment",
         "Steps (NonEmpty)",
-        "Matches (P1+P2)",
+        "Matches (P1+P2+P3)",
         "LineCov",
+        "Stalled",
+        "JP",
+        "EN-Mix",
+        "Short<=5",
+        "Paren",
         "Seq%",
         "Jump (>=4)",
         "MaxJ",
@@ -1500,8 +1547,10 @@ def format_comparison_markdown(
         cols = [
             f"`{row['experiment']}`",
             f"{row['asr_steps']} ({row['non_empty_steps']})",
-            f"{row['total_matches']} ({row['matches_p1']}+{row['matches_p2']})",
+            f"{row['total_matches']} ({row['matches_p1']}+{row['matches_p2']}+{row.get('matches_p3', 0)})",
             f"{row['unique_lines_matched']}/{row['total_lines']} ({_fmt_pct(row['line_coverage'])})",
+            eval_matching.format_stalled_cell(row, count_key="songs_count"),
+            *eval_matching.format_line_type_cells(row),
             _fmt_pct(row["sequential_rate"]),
             f"{row['jump_advances']} ({jmp4})",
             str(row["max_jump"]),

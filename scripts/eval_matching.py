@@ -10,6 +10,7 @@ import argparse
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -917,6 +918,10 @@ def replay_trace(
     seek_reanchors = 0
     lag_reanchors = 0
     rewind_advances = 0
+    last_match_elapsed_sec: float | None = None
+    last_event_elapsed_sec: float = 0.0
+    trailing_non_empty_steps = 0
+    max_playback_ratio: float | None = None
 
     anchor_evals: list[dict[str, Any]] = []
     timeline_rows: list[dict[str, Any]] = []
@@ -924,7 +929,21 @@ def replay_trace(
     for event in events_list:
         elapsed_sec = float(event.get("elapsed_sec") or 0.0)
         clock.now = base_time + elapsed_sec
+        last_event_elapsed_sec = elapsed_sec
         ev_type = event.get("type")
+
+        pb_ev = event.get("playback") or {}
+        est_ms_ev = pb_ev.get("estimated_progress_ms")
+        if est_ms_ev is None:
+            est_ms_ev = pb_ev.get("spotify_progress_ms")
+        dur_ms_ev = pb_ev.get("duration_ms")
+        if est_ms_ev is not None and dur_ms_ev is not None and float(dur_ms_ev) > 0:
+            pb_ratio_ev = min(1.0, max(0.0, float(est_ms_ev) / float(dur_ms_ev)))
+            max_playback_ratio = (
+                pb_ratio_ev
+                if max_playback_ratio is None
+                else max(max_playback_ratio, pb_ratio_ev)
+            )
 
         if ev_type == "asr_step":
             asr_steps += 1
@@ -943,7 +962,7 @@ def replay_trace(
                 if infer_val > step_budget_ms:
                     infer_over_budget_count += 1
 
-            strategy.update_playback_progress(event.get("playback") or {})
+            strategy.update_playback_progress(pb_ev)
             match_payload, step_trace = strategy.step(raw_text, asr_info)
             decision = str(step_trace.get("decision") or "")
             matched_idx = step_trace.get("matched_index")
@@ -956,6 +975,8 @@ def replay_trace(
                 parity_matches += 1
 
             if match_payload is not None and matched_idx is not None:
+                last_match_elapsed_sec = elapsed_sec
+                trailing_non_empty_steps = 0
                 matched_idx = int(matched_idx)
                 display_idx = int(display_idx)
                 pred_display_index = display_idx
@@ -988,6 +1009,8 @@ def replay_trace(
                     elif delta < 0:
                         rewind_advances += 1
                 prev_matched_index = matched_idx
+            elif raw_text.strip():
+                trailing_non_empty_steps += 1
 
             timeline_rows.append(
                 {
@@ -1076,6 +1099,16 @@ def replay_trace(
         else (1.0 if parity_applicable else None)
     )
 
+    stalled = detect_track_stall(
+        total_lines=total_lines,
+        matched_unique_lines=matched_unique_lines,
+        last_match_elapsed_sec=last_match_elapsed_sec,
+        last_event_elapsed_sec=last_event_elapsed_sec,
+        trailing_non_empty_steps=trailing_non_empty_steps,
+        max_playback_ratio=max_playback_ratio,
+    )
+    line_type_coverage = compute_line_type_coverage(lyrics, matched_unique_lines)
+
     summary = {
         "trace_path": trace_data["path"],
         "track": session_start.get("track") or {},
@@ -1093,6 +1126,8 @@ def replay_trace(
         "line_coverage": round(len(matched_unique_lines) / total_lines, 4)
         if total_lines > 0
         else 0.0,
+        "stalled": stalled,
+        "line_type_coverage": line_type_coverage,
         "sequential_advances": sequential_advances,
         "jump_advances": jump_advances,
         "sequential_rate": round(sequential_advances / total_transitions, 4)
@@ -1182,6 +1217,8 @@ def aggregate_summaries(
         "line_coverage": round(unique_matched / total_lines, 4)
         if total_lines > 0
         else 0.0,
+        "stalled_count": sum(1 for s in summaries if s.get("stalled")),
+        "line_type_coverage": aggregate_line_type_coverage(summaries),
         "sequential_advances": seq_adv,
         "jump_advances": jmp_adv,
         "sequential_rate": round(seq_adv / total_transitions, 4)
@@ -1217,12 +1254,125 @@ def aggregate_summaries(
     }
 
 
+_LINE_TYPE_KEYS: tuple[str, ...] = ("jp", "en_mix", "short", "paren")
+_PAREN_LINE_RE = re.compile(r"[\(（][^\)）]+[\)）]")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def classify_lyric_line(line: dict[str, Any]) -> dict[str, bool]:
+    """Classify one lyric line into JP / EN-Mix / Short<=5 / Paren categories."""
+    orig = str(line.get("original") or line.get("text") or "")
+    norm = re.sub(r"\s+", "", str(line.get("normalized") or line.get("match_key") or ""))
+    paren = bool(_PAREN_LINE_RE.search(orig))
+    en_mix = bool(_ASCII_WORD_RE.search(orig))
+    short = 1 <= len(norm) <= 5
+    jp = not (paren or en_mix or short)
+    return {"jp": jp, "en_mix": en_mix, "short": short, "paren": paren}
+
+
+def compute_line_type_coverage(
+    lyrics: list[dict[str, Any]], matched_indices: set[int]
+) -> dict[str, dict[str, Any]]:
+    """Compute per-category line coverage stats for one track."""
+    counts: dict[str, list[int]] = {k: [0, 0] for k in _LINE_TYPE_KEYS}
+    for idx, line in enumerate(lyrics):
+        flags = classify_lyric_line(line)
+        is_matched = idx in matched_indices
+        for k in _LINE_TYPE_KEYS:
+            if flags[k]:
+                counts[k][1] += 1
+                if is_matched:
+                    counts[k][0] += 1
+    return {
+        k: {
+            "matched": counts[k][0],
+            "total": counts[k][1],
+            "rate": round(counts[k][0] / counts[k][1], 4) if counts[k][1] > 0 else None,
+        }
+        for k in _LINE_TYPE_KEYS
+    }
+
+
+def aggregate_line_type_coverage(
+    summaries: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate line-type coverage totals across multiple track summaries."""
+    counts: dict[str, list[int]] = {k: [0, 0] for k in _LINE_TYPE_KEYS}
+    for s in summaries:
+        ltc = s.get("line_type_coverage")
+        if not isinstance(ltc, dict):
+            continue
+        for k in _LINE_TYPE_KEYS:
+            entry = ltc.get(k)
+            if isinstance(entry, dict):
+                counts[k][0] += int(entry.get("matched") or 0)
+                counts[k][1] += int(entry.get("total") or 0)
+    return {
+        k: {
+            "matched": counts[k][0],
+            "total": counts[k][1],
+            "rate": round(counts[k][0] / counts[k][1], 4) if counts[k][1] > 0 else None,
+        }
+        for k in _LINE_TYPE_KEYS
+    }
+
+
+def detect_track_stall(
+    *,
+    total_lines: int,
+    matched_unique_lines: set[int],
+    last_match_elapsed_sec: float | None,
+    last_event_elapsed_sec: float,
+    trailing_non_empty_steps: int,
+    max_playback_ratio: float | None = None,
+) -> bool:
+    """Detect whether lyric synchronization suffered a mid-song stall deadlock."""
+    if total_lines < 8:
+        return False
+    if not matched_unique_lines:
+        return bool(trailing_non_empty_steps >= 8 and last_event_elapsed_sec >= 25.0)
+    max_idx = max(matched_unique_lines)
+    remaining = (total_lines - 1) - max_idx
+    trailing_sec = last_event_elapsed_sec - (
+        last_match_elapsed_sec if last_match_elapsed_sec is not None else 0.0
+    )
+    line_ratio = (max_idx + 1) / total_lines
+    if remaining >= 8 and trailing_sec >= 25.0 and trailing_non_empty_steps >= 5:
+        if max_playback_ratio is not None:
+            return (max_playback_ratio - line_ratio) >= 0.15
+        return True
+    return False
+
+
 def _fmt_pct(val: float | None, *, none_text: str = "-") -> str:
     return f"{val * 100:.1f}%" if val is not None else none_text
 
 
 def _fmt_num(val: float | None, digits: int = 2) -> str:
     return f"{val:.{digits}f}" if val is not None else "-"
+
+
+def format_stalled_cell(row: dict[str, Any], *, count_key: str = "traces_count") -> str:
+    """Format stalled indicator for per-song or aggregated comparison tables."""
+    if "stalled_count" in row:
+        total = row.get(count_key, row.get("traces_count", row.get("songs_count", 0)))
+        return f"{row['stalled_count']}/{total}"
+    if "stalled" in row:
+        return "YES" if row.get("stalled") else "no"
+    return "-"
+
+
+def format_line_type_cells(row: dict[str, Any]) -> list[str]:
+    """Format JP / EN-Mix / Short<=5 / Paren coverage rate cells."""
+    ltc = row.get("line_type_coverage")
+    if not isinstance(ltc, dict):
+        return ["-", "-", "-", "-"]
+    cells: list[str] = []
+    for k in _LINE_TYPE_KEYS:
+        entry = ltc.get(k)
+        rate = entry.get("rate") if isinstance(entry, dict) else None
+        cells.append(_fmt_pct(rate))
+    return cells
 
 
 def format_comparison_markdown(rows: list[dict[str, Any]]) -> str:
@@ -1232,6 +1382,11 @@ def format_comparison_markdown(rows: list[dict[str, Any]]) -> str:
         "Steps (NonEmpty)",
         "Matches (P1+P2+P3)",
         "Line Cov",
+        "Stalled",
+        "JP",
+        "EN-Mix",
+        "Short<=5",
+        "Paren",
         "Seq (+1)",
         "Jumps (>=2)",
         "Max Jump",
@@ -1266,6 +1421,8 @@ def format_comparison_markdown(rows: list[dict[str, Any]]) -> str:
             f"{row['asr_steps']} ({row['non_empty_steps']})",
             f"{row['total_matches']} ({row['matches_p1']}+{row['matches_p2']}+{row.get('matches_p3', 0)})",
             f"{row['unique_lines_matched']}/{row['total_lines']} ({_fmt_pct(row['line_coverage'])})",
+            format_stalled_cell(row),
+            *format_line_type_cells(row),
             _fmt_pct(row["sequential_rate"]),
             str(row["jump_advances"]),
             str(row["max_jump"]),
@@ -1286,6 +1443,11 @@ def format_comparison_table(rows: list[dict[str, Any]]) -> str:
         "Steps",
         "P1+P2+P3",
         "LineCov",
+        "Stalled",
+        "JP",
+        "EN-Mix",
+        "Short<=5",
+        "Paren",
         "Seq%",
         "Jump",
         "MaxJ",
@@ -1318,6 +1480,8 @@ def format_comparison_table(rows: list[dict[str, Any]]) -> str:
                 f"{row['asr_steps']}({row['non_empty_steps']})",
                 f"{row['matches_p1']}+{row['matches_p2']}+{row.get('matches_p3', 0)}",
                 f"{row['unique_lines_matched']}/{row['total_lines']} ({_fmt_pct(row['line_coverage'])})",
+                format_stalled_cell(row),
+                *format_line_type_cells(row),
                 _fmt_pct(row["sequential_rate"]),
                 str(row["jump_advances"]),
                 str(row["max_jump"]),
