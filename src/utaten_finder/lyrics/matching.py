@@ -32,6 +32,70 @@ except Exception:
     KAKASI_AVAILABLE = False
 
 
+_PROMPT_PUA_CONTROL_RE = re.compile(r"[\uE000-\uF8FF\x00-\x1F\x7F]")
+_PROMPT_BRACKET_QUOTE_RE = re.compile(
+    r"[()（）\[\]［］【】「」『』\"“”‘’〈〉《》〔〕]|(?<![A-Za-z])'|'(?![A-Za-z])"
+)
+_PROMPT_SPECIAL_SYMBOL_RE = re.compile(r"[\u0370-\u03FF\u2200-\u22FF]")
+_PROMPT_MIXED_ZERO_RE = re.compile(r"[A-Za-z0-9]+〇[A-Za-z0-9]*|[A-Za-z0-9]*〇[A-Za-z0-9]+")
+_PROMPT_LEETSPEAK_TOKEN_RE = re.compile(
+    r"(?i)\b(?:[a-z]+\d+[a-z]+[a-z0-9]*|\d+[a-z]+\d+[a-z0-9]*|\d+[a-z]{2,})\b"
+)
+_PROMPT_VALID_ORDINAL_RE = re.compile(
+    r"^(?:\d*(?:1[123]th|[04-9]th|(?<!1)1st|(?<!1)2nd|(?<!1)3rd)|1st|2nd|3rd)$",
+    re.IGNORECASE,
+)
+_PROMPT_STRAY_EDGE_CHARS = " 、。・,.;:!?-\t\r\n"
+
+
+def _strip_prompt_brackets_and_controls(text: str) -> str:
+    s = _PROMPT_PUA_CONTROL_RE.sub("", text or "")
+    s = _PROMPT_BRACKET_QUOTE_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip(_PROMPT_STRAY_EDGE_CHARS)
+
+
+def _is_unsafe_prompt_token(token: str) -> bool:
+    if _PROMPT_VALID_ORDINAL_RE.match(token):
+        return False
+    return bool(_PROMPT_LEETSPEAK_TOKEN_RE.match(token))
+
+
+def _contains_unsafe_prompt_symbols(text: str) -> bool:
+    if _PROMPT_SPECIAL_SYMBOL_RE.search(text):
+        return True
+    if _PROMPT_MIXED_ZERO_RE.search(text):
+        return True
+    for m in _PROMPT_LEETSPEAK_TOKEN_RE.finditer(text):
+        if _is_unsafe_prompt_token(m.group(0)):
+            return True
+    return False
+
+
+def sanitize_prompt_line(original: str, reading: str = "") -> str:
+    """Sanitize a lyric line for Whisper ``initial_prompt``.
+
+    Removes brackets/quotes that trigger SDH non-speech tags, strips PUA/control
+    characters, and replaces or removes leetspeak / math / Greek symbols using
+    ``reading`` when available.
+    """
+    cleaned = _strip_prompt_brackets_and_controls(original)
+    if not cleaned:
+        return ""
+    if _contains_unsafe_prompt_symbols(cleaned):
+        clean_reading = _strip_prompt_brackets_and_controls(reading)
+        if clean_reading and not _contains_unsafe_prompt_symbols(clean_reading):
+            return clean_reading
+        cleaned = _PROMPT_SPECIAL_SYMBOL_RE.sub(" ", cleaned)
+        cleaned = _PROMPT_MIXED_ZERO_RE.sub(" ", cleaned)
+        cleaned = _PROMPT_LEETSPEAK_TOKEN_RE.sub(
+            lambda m: m.group(0) if _PROMPT_VALID_ORDINAL_RE.match(m.group(0)) else " ",
+            cleaned,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(_PROMPT_STRAY_EDGE_CHARS)
+    return cleaned
+
+
 def normalize_match_text(text):
     text = text or ""
     text = text.lower()
@@ -946,6 +1010,8 @@ class LyricSyncEngine:
         lag_reanchor_min_chars: int = 6,
         lag_reanchor_no_playback_stall_seconds: float = 18.0,
         lag_reanchor_no_playback_max_extra_lines: int = 24,
+        prompt_stale_seconds: float | None = None,
+        prompt_max_ratio_lag: float | None = None,
         emit_events: bool = True,
     ) -> None:
         if display_mode not in _VALID_DISPLAY_MODES:
@@ -1070,6 +1136,18 @@ class LyricSyncEngine:
         self._lag_reanchor_no_playback_max_extra_lines = max(
             1, int(lag_reanchor_no_playback_max_extra_lines)
         )
+        stale_sec_val = (
+            float(prompt_stale_seconds)
+            if prompt_stale_seconds is not None
+            else float(getattr(config, "ASR_PROMPT_STALE_SECONDS", 10.0))
+        )
+        max_lag_val = (
+            float(prompt_max_ratio_lag)
+            if prompt_max_ratio_lag is not None
+            else float(getattr(config, "ASR_PROMPT_MAX_RATIO_LAG", 0.15))
+        )
+        self._prompt_stale_seconds = max(0.0, stale_sec_val)
+        self._prompt_max_ratio_lag = max(0.0, min(1.0, max_lag_val))
         self._lyrics_corpus = ""
         self._track_slug = ""
         self._track_song_id = ""
@@ -1241,6 +1319,8 @@ class LyricSyncEngine:
             "lag_reanchor_min_chars": self._lag_reanchor_min_chars,
             "lag_reanchor_no_playback_stall_seconds": self._lag_reanchor_no_playback_stall_seconds,
             "lag_reanchor_no_playback_max_extra_lines": self._lag_reanchor_no_playback_max_extra_lines,
+            "prompt_stale_seconds": self._prompt_stale_seconds,
+            "prompt_max_ratio_lag": self._prompt_max_ratio_lag,
         }
 
     def _clear_seek_state_locked(self) -> None:
@@ -2024,23 +2104,42 @@ class LyricSyncEngine:
             ratio = self._current_playback_ratio_locked(playback)
             if ratio is not None:
                 start_idx = max(0, self._timeline.line_for_ratio(ratio) - 1)
+        else:
+            now = self._clock()
+            elapsed = self._elapsed_since_success_locked(now)
+            if self._prompt_stale_seconds > 0.0 and elapsed >= self._prompt_stale_seconds:
+                return []
+            playback = self._snapshot_playback_progress_locked(now)
+            ratio = self._current_playback_ratio_locked(playback)
+            if ratio is not None and self._prompt_max_ratio_lag > 0.0:
+                if self._current_index >= 0:
+                    cur_ratio = self._timeline.line_center_ratio(self._current_index)
+                    if (ratio - cur_ratio) > self._prompt_max_ratio_lag:
+                        return []
+                elif ratio > max(0.20, self._prompt_max_ratio_lag):
+                    return []
         if start_idx >= len(self._lyrics):
             return []
 
         parts: list[str] = []
         total_chars = 0
         for line in self._lyrics[start_idx:]:
-            orig = str(line.get("original") or "").strip()
-            if not orig:
+            clean_line = sanitize_prompt_line(
+                str(line.get("original") or ""),
+                str(line.get("reading") or ""),
+            )
+            if not clean_line:
                 continue
             sep_len = 1 if parts else 0
-            if parts and (total_chars + sep_len + len(orig)) > limit_chars:
+            if parts and (total_chars + sep_len + len(clean_line)) > limit_chars:
                 break
-            if not parts and len(orig) > limit_chars:
-                parts.append(orig[:limit_chars])
+            if not parts and len(clean_line) > limit_chars:
+                truncated = clean_line[:limit_chars].rstrip(_PROMPT_STRAY_EDGE_CHARS)
+                if truncated:
+                    parts.append(truncated)
                 break
-            parts.append(orig)
-            total_chars += sep_len + len(orig)
+            parts.append(clean_line)
+            total_chars += sep_len + len(clean_line)
             if len(parts) >= limit_lines:
                 break
         return parts

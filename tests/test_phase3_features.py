@@ -486,6 +486,15 @@ class TestDistilledInitialPromptAndCacheIntegrity(unittest.TestCase):
             long_prompt[:25],
         )
 
+        # Raw brackets / PUA chars passed to build_asr_initial_prompt are stripped safely.
+        self.assertEqual(
+            asr_worker.build_asr_initial_prompt(
+                {"initial_prompt": "(子供みたいに戯れあってさ)\ue000"},
+                model_name="large-v3",
+            ),
+            "子供みたいに戯れあってさ",
+        )
+
         # CPU mode caps beam_size and best_of at 2 while keeping initial_prompt behavior.
         cpu_kwargs, cpu_prompt = asr_worker.build_transcribe_kwargs(
             {"initial_prompt": "春泥棒が風を運ぶ"},

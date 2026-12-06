@@ -13,7 +13,7 @@ import wave
 
 from utaten_finder.audio.cuda_loader import prepare_windows_cuda_dll_paths
 from utaten_finder.core import config, events
-from utaten_finder.lyrics.matching import filter_asr_segments
+from utaten_finder.lyrics.matching import filter_asr_segments, sanitize_prompt_line
 from utaten_finder.lyrics.trace import sanitize_trace_slug
 
 with config.startup_progress_stage(0.20, 0.30, "載入音訊重採樣模組 (SciPy)..."):
@@ -715,7 +715,7 @@ def build_asr_initial_prompt(
         return ""
     if not isinstance(asr_ctx, dict):
         return ""
-    raw_prompt = str(asr_ctx.get("initial_prompt") or "").strip()
+    raw_prompt = sanitize_prompt_line(str(asr_ctx.get("initial_prompt") or ""))
     max_prompt_chars = int(
         getattr(config, "ASR_INITIAL_PROMPT_MAX_CHARS", 25)
     )
