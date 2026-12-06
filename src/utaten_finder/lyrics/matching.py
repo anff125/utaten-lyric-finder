@@ -144,6 +144,7 @@ UNCONDITIONAL_HALLUCINATIONS: tuple[str, ...] = (
     "サブタイトル",
     "キミノミヤ",
     "キヨヒヨ",
+    "次回予告",
 )
 
 INTERLUDE_FILLER_HALLUCINATIONS: frozenset[str] = frozenset(
@@ -161,6 +162,10 @@ INTERLUDE_FILLER_HALLUCINATIONS: frozenset[str] = frozenset(
         "拍手",
         "音楽",
         "歌詞",
+        "エンディング",
+        "えんでぃんぐ",
+        "次回予告",
+        "じかいよこく",
         "me",
         "you",
         "お",
@@ -182,6 +187,16 @@ _PUNCT_STRIP_KEEP_LONG_RE = re.compile(r"[\s\u3000、。,.!！?？『』「」\\
 _HALLUCINATION_STRIP_RE = re.compile(
     r"[\s\u3000、。,.!！?？『』「」()（）【】・/／:：\\ー〜~…\-]+"
 )
+_CREDIT_ATTRIBUTION_RE = re.compile(
+    r"(?:サブタイトル|字幕作成者?|字幕制作)\s*(?:[:：]\s*|\s+)[^\s、。,.!！?？]{1,12}"
+)
+_BY_INITIAL_HALLUCINATION_RE = re.compile(
+    r"(?<![A-Za-z0-9\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF])[Bb][Yy]\s+[A-Z](?:\.[A-Z]?\.?|(?=$|[\s、。,.!！?？]))"
+)
+_REPEATED_OUTRO_HALLUCINATION_RE = re.compile(
+    r"^(?:エンディング|えんでぃんぐ|次回予告|じかいよこく)+$"
+)
+_HALFWIDTH_DIGITS_MAP = str.maketrans("０１２３４５６７８９", "0123456789")
 _BENIGN_LYRIC_SYMBOLS = frozenset("♪♫♡♥☆★♩♬♭♮♯")
 
 
@@ -287,17 +302,28 @@ def _map_hira_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
 _TRAILING_HALLUCINATION_PUNCT = frozenset("。．.!！?？・")
 
 
-def strip_unconditional_hallucinations(text: str) -> tuple[str, list[str]]:
-    """Remove unconditional Whisper hallucinations via exact and kana-normalized matching."""
+def strip_unconditional_hallucinations(
+    text: str, *, lyrics_corpus_lower: str = ""
+) -> tuple[str, list[str]]:
+    """Remove unconditional Whisper hallucinations via exact, credit-pattern, and kana-normalized matching."""
     cleaned = str(text or "")
     if not cleaned:
         return "", []
 
+    corpus_lower = (lyrics_corpus_lower or "").lower()
     removed: list[str] = []
 
     def _record(phrase: str) -> None:
         if phrase and phrase not in removed:
             removed.append(phrase)
+
+    def _in_corpus(candidate: str) -> bool:
+        if not corpus_lower or not candidate:
+            return False
+        cand_norm = _normalize_hallucination_key(candidate)
+        return _is_token_in_lyrics_corpus(
+            candidate.strip().lower(), corpus_lower
+        ) or (bool(cand_norm) and _is_token_in_lyrics_corpus(cand_norm, corpus_lower))
 
     def _apply_delete_mask(source: str, mask: list[bool]) -> str:
         for idx in range(1, len(source)):
@@ -309,9 +335,25 @@ def strip_unconditional_hallucinations(text: str) -> tuple[str, list[str]]:
                 mask[idx] = True
         return "".join(ch for pos, ch in enumerate(source) if not mask[pos])
 
+    struct_mask = [False] * len(cleaned)
+    struct_matched = False
+    for pattern in (_CREDIT_ATTRIBUTION_RE, _BY_INITIAL_HALLUCINATION_RE):
+        for m in pattern.finditer(cleaned):
+            matched_txt = m.group(0).strip()
+            if not matched_txt or _in_corpus(matched_txt):
+                continue
+            _record(matched_txt)
+            struct_matched = True
+            for pos in range(m.start(), m.end()):
+                struct_mask[pos] = True
+    if struct_matched:
+        cleaned = _apply_delete_mask(cleaned, struct_mask)
+
     exact_mask = [False] * len(cleaned)
     exact_matched = False
     for phrase in _UNCONDITIONAL_HALLUCINATIONS_SORTED:
+        if _in_corpus(phrase):
+            continue
         start_idx = 0
         while True:
             found = cleaned.find(phrase, start_idx)
@@ -335,6 +377,8 @@ def strip_unconditional_hallucinations(text: str) -> tuple[str, list[str]]:
         matched_any = False
         for phrase, phrase_key in _UNCONDITIONAL_HALLUCINATION_KEYS:
             if not phrase_key or len(phrase_key) > len(norm_hira):
+                continue
+            if _in_corpus(phrase):
                 continue
             start_idx = 0
             while True:
@@ -607,7 +651,9 @@ def filter_asr_segments(
         if not isinstance(seg, dict):
             continue
         seg_text = str(seg.get("text") or "")
-        cleaned, stripped_phrases = strip_unconditional_hallucinations(seg_text)
+        cleaned, stripped_phrases = strip_unconditional_hallucinations(
+            seg_text, lyrics_corpus_lower=corpus_lower
+        )
         for phrase in stripped_phrases:
             _record_removed_phrase(phrase)
 
@@ -621,90 +667,132 @@ def filter_asr_segments(
         no_speech_prob = _opt_finite_float(seg.get("no_speech_prob"))
         compression_ratio = _opt_finite_float(seg.get("compression_ratio"))
 
+        punct_stripped = _PUNCT_STRIP_KEEP_LONG_RE.sub(
+            "", cleaned_stripped
+        ).lower()
+        norm_seg = normalize_match_text(cleaned_stripped)
+        hira_raw = normalize_to_hiragana(cleaned_stripped)
+        hira_seg = normalize_match_text(hira_raw)
+        hira_half_seg = normalize_match_text(hira_raw.translate(_HALFWIDTH_DIGITS_MAP))
+        digit_norm_seg = normalize_match_text(
+            normalize_japanese_numbers(hira_half_seg or norm_seg)
+        )
+        phono_seg = normalize_singing_phonology(hira_seg) if hira_seg else ""
+        en_hira_seg = (
+            normalize_match_text(english_to_hiragana_approx(cleaned_stripped))
+            if re.search(r"[A-Za-z]", cleaned_stripped)
+            else ""
+        )
+        en_phono_seg = normalize_singing_phonology(en_hira_seg) if en_hira_seg else ""
+
+        cand_keys = [
+            key
+            for key in (
+                cleaned_stripped.lower(),
+                punct_stripped,
+                norm_seg,
+                hira_seg,
+                hira_half_seg,
+                digit_norm_seg,
+                phono_seg,
+                en_hira_seg,
+                en_phono_seg,
+            )
+            if key
+        ]
+        present_in_lyrics = any(
+            _is_token_in_lyrics_corpus(key, corpus_lower) for key in cand_keys
+        )
+        corpus_match_strong = present_in_lyrics and (
+            len(hira_seg or norm_seg) >= 4
+            or has_repetitive_token_loop(cleaned_stripped)
+        )
+
         drop_reason = ""
-        if no_speech_prob is not None and (
+        high_nsp = no_speech_prob is not None and (
             no_speech_prob > max_no_speech_prob
             or (
                 no_speech_prob > 0.45
                 and avg_logprob is not None
                 and avg_logprob < -0.50
             )
+        )
+        if high_nsp and not (
+            corpus_match_strong
+            and avg_logprob is not None
+            and avg_logprob >= -0.50
         ):
             drop_reason = "high_no_speech_prob"
-        elif avg_logprob is not None and avg_logprob < min_avg_logprob:
-            drop_reason = "low_avg_logprob"
-        else:
-            punct_stripped = _PUNCT_STRIP_KEEP_LONG_RE.sub(
-                "", cleaned_stripped
-            ).lower()
-            norm_seg = normalize_match_text(cleaned_stripped)
-            hira_seg = normalize_match_text(
-                normalize_to_hiragana(cleaned_stripped)
-            )
-            cand_keys = [
-                key
-                for key in (
-                    cleaned_stripped.lower(),
-                    punct_stripped,
-                    norm_seg,
-                    hira_seg,
+
+        if not drop_reason:
+            eff_min_logprob = (
+                min(min_avg_logprob, -1.20)
+                if (
+                    min_avg_logprob <= -0.75
+                    and corpus_match_strong
+                    and (no_speech_prob is None or no_speech_prob <= 0.30)
                 )
-                if key
-            ]
-            present_in_lyrics = any(
-                _is_token_in_lyrics_corpus(key, corpus_lower)
-                for key in cand_keys
+                else min_avg_logprob
             )
+            if avg_logprob is not None and avg_logprob < eff_min_logprob:
+                drop_reason = "low_avg_logprob"
 
-            if (
-                compression_ratio is not None
-                and compression_ratio > max_compression_ratio
-                and not (present_in_lyrics and compression_ratio <= corpus_max_cr)
-            ):
-                drop_reason = "high_compression_ratio"
+        if not drop_reason:
+            if corpus_match_strong and len(hira_seg or norm_seg) >= 12:
+                eff_max_cr = max(corpus_max_cr, 4.5)
+            elif present_in_lyrics:
+                eff_max_cr = corpus_max_cr
             else:
-                if filter_prompt_echo and initial_prompt:
-                    is_echo, echo_reason = is_prompt_echo_hallucination(
-                        cleaned_stripped,
-                        initial_prompt,
-                        prompt_lines=prompt_lines,
-                        lyrics_corpus=lyrics_corpus,
-                        max_chars=prompt_echo_max_chars,
-                        similarity_threshold=prompt_echo_similarity,
-                        min_matched_clauses=prompt_echo_min_clauses,
-                    )
-                else:
-                    is_echo, echo_reason = False, ""
+                eff_max_cr = max_compression_ratio
+            if compression_ratio is not None and compression_ratio > eff_max_cr:
+                drop_reason = "high_compression_ratio"
 
-                if is_echo:
-                    drop_reason = echo_reason
-                    _record_removed_phrase(cleaned_stripped)
-                elif is_non_jp_en_noise_segment(
+        if not drop_reason:
+            if filter_prompt_echo and initial_prompt:
+                is_echo, echo_reason = is_prompt_echo_hallucination(
                     cleaned_stripped,
-                    lyrics_corpus_lower=corpus_lower,
-                    present_in_lyrics=present_in_lyrics,
-                ):
-                    drop_reason = "non_jp_en_noise"
+                    initial_prompt,
+                    prompt_lines=prompt_lines,
+                    lyrics_corpus=lyrics_corpus,
+                    max_chars=prompt_echo_max_chars,
+                    similarity_threshold=prompt_echo_similarity,
+                    min_matched_clauses=prompt_echo_min_clauses,
+                )
+            else:
+                is_echo, echo_reason = False, ""
+
+            if is_echo:
+                drop_reason = echo_reason
+                _record_removed_phrase(cleaned_stripped)
+            elif is_non_jp_en_noise_segment(
+                cleaned_stripped,
+                lyrics_corpus_lower=corpus_lower,
+                present_in_lyrics=present_in_lyrics,
+            ):
+                drop_reason = "non_jp_en_noise"
+                _record_removed_phrase(cleaned_stripped)
+            elif (
+                has_repetitive_token_loop(cleaned_stripped)
+                and not present_in_lyrics
+            ):
+                drop_reason = "repetitive_loop"
+                _record_removed_phrase(cleaned_stripped)
+            elif filter_interlude_fillers and not present_in_lyrics:
+                is_filler = any(
+                    key in INTERLUDE_FILLER_HALLUCINATIONS
+                    for key in cand_keys
+                ) or bool(
+                    _REPEATED_OUTRO_HALLUCINATION_RE.fullmatch(norm_seg)
+                    or _REPEATED_OUTRO_HALLUCINATION_RE.fullmatch(hira_seg)
+                )
+                is_low_conf_single = (
+                    len(norm_seg) == 1
+                    and avg_logprob is not None
+                    and avg_logprob < -0.45
+                )
+                if is_filler or is_low_conf_single:
+                    drop_reason = "interlude_filler"
                     _record_removed_phrase(cleaned_stripped)
-                elif (
-                    has_repetitive_token_loop(cleaned_stripped)
-                    and not present_in_lyrics
-                ):
-                    drop_reason = "repetitive_loop"
-                    _record_removed_phrase(cleaned_stripped)
-                elif filter_interlude_fillers and not present_in_lyrics:
-                    is_filler = any(
-                        key in INTERLUDE_FILLER_HALLUCINATIONS
-                        for key in cand_keys
-                    )
-                    is_low_conf_single = (
-                        len(norm_seg) == 1
-                        and avg_logprob is not None
-                        and avg_logprob < -0.45
-                    )
-                    if is_filler or is_low_conf_single:
-                        drop_reason = "interlude_filler"
-                        _record_removed_phrase(cleaned_stripped)
 
         if drop_reason:
             filtered_segments.append(
@@ -715,7 +803,9 @@ def filter_asr_segments(
         kept_segments.append({**seg, "text": cleaned})
 
     result_text = "".join(str(seg.get("text") or "") for seg in kept_segments)
-    result_text, post_stripped = strip_unconditional_hallucinations(result_text)
+    result_text, post_stripped = strip_unconditional_hallucinations(
+        result_text, lyrics_corpus_lower=corpus_lower
+    )
     for phrase in post_stripped:
         _record_removed_phrase(phrase)
     result_text = result_text.strip()
@@ -2007,7 +2097,9 @@ class LyricSyncEngine:
             self._beam_buffer_at = None
 
             corpus_parts: list[str] = []
-            for line, alt_key in zip(self._lyrics, self._alt_match_keys):
+            for line, match_key, alt_key in zip(
+                self._lyrics, self._match_keys, self._alt_match_keys
+            ):
                 for key in ("original", "normalized", "reading", "alt_normalized"):
                     val = str(line.get(key) or "").strip()
                     if val:
@@ -2015,6 +2107,8 @@ class LyricSyncEngine:
                         norm_val = normalize_match_text(val)
                         if norm_val:
                             corpus_parts.append(norm_val)
+                if match_key:
+                    corpus_parts.append(match_key)
                 if alt_key:
                     corpus_parts.append(alt_key)
             self._lyrics_corpus = "\n".join(corpus_parts)

@@ -3456,5 +3456,80 @@ class TestIssue36PhonologyAndDualMatchKey(unittest.TestCase):
                 self.assertEqual(r1["matched_index"], 1)
 
 
+class TestIssue37HallucinationAndCorpusRescue(unittest.TestCase):
+    def test_structured_credit_by_initial_and_outro_hallucinations(self) -> None:
+        cleaned, removed = strip_unconditional_hallucinations("サブタイトル キョウ")
+        self.assertEqual(cleaned, "")
+        self.assertTrue(removed)
+
+        cleaned_by, removed_by = strip_unconditional_hallucinations("by H.")
+        self.assertEqual(cleaned_by, "")
+        self.assertTrue(removed_by)
+
+        # Normal English lyrics like "by heart" must not be stripped.
+        cleaned_ok, removed_ok = strip_unconditional_hallucinations("learn it by heart")
+        self.assertEqual(cleaned_ok, "learn it by heart")
+        self.assertEqual(removed_ok, [])
+
+        # Outro fillers are dropped when absent from corpus, kept when present.
+        for noise in ("サブタイトル キョウ", "by H.", "エンディング", "エンディングエンディング", "次回予告"):
+            res_drop = filter_asr_segments(
+                [{"text": noise, "avg_logprob": -0.2, "no_speech_prob": 0.05, "compression_ratio": 1.0}],
+                lyrics_corpus="夜空に咲く花火を見上げて",
+            )
+            self.assertEqual(res_drop["text"], "", msg=f"failed to drop {noise}")
+
+        res_keep = filter_asr_segments(
+            [{"text": "エンディング", "avg_logprob": -0.2, "no_speech_prob": 0.05, "compression_ratio": 1.0}],
+            lyrics_corpus="エンディングまであと少し",
+        )
+        self.assertEqual(res_keep["text"], "エンディング")
+
+    def test_corpus_aware_confidence_exemptions_rescue_true_lyrics_only(self) -> None:
+        corpus = (
+            "hu hu hu hu hu\n"
+            "huhuhuhuhu\n"
+            "恐れずに\nおそれずに\n"
+            "詰まるまで\nつまるまで\n"
+            "you're my special\nyouremyspecial\nゆあまいすぺしゃる\n"
+            "ダンダダンダンダダンダンダダン\nだんだだんだんだだんだんだだん\n"
+        )
+
+        # 1. Scat / humming with high no_speech_prob but strong avg_logprob >= -0.50 -> rescued.
+        scat_res = filter_asr_segments(
+            [{"text": "HU HU HU HU HU", "avg_logprob": -0.31, "no_speech_prob": 0.92, "compression_ratio": 1.4}],
+            lyrics_corpus=corpus,
+        )
+        self.assertEqual(scat_res["text"], "HU HU HU HU HU")
+
+        # 2. Heavy-instrumental true lyrics with low_avg_logprob (-1.12) & nsp <= 0.30 -> rescued.
+        for lyric in ("恐れずに", "詰まるまで", "You're my special"):
+            res = filter_asr_segments(
+                [{"text": lyric, "avg_logprob": -1.12, "no_speech_prob": 0.15, "compression_ratio": 1.1}],
+                lyrics_corpus=corpus,
+            )
+            self.assertEqual(res["text"], lyric, msg=f"failed to rescue {lyric}")
+
+        # Non-corpus gibberish with identical -1.12 logprob is still dropped.
+        non_corpus_low = filter_asr_segments(
+            [{"text": "関係ない雑音フレーズ", "avg_logprob": -1.12, "no_speech_prob": 0.15, "compression_ratio": 1.1}],
+            lyrics_corpus=corpus,
+        )
+        self.assertEqual(non_corpus_low["text"], "")
+
+        # 3. Repetitive chorus (>= 12 chars) with high compression_ratio (3.68) in corpus -> rescued; non-corpus dropped.
+        chorus_res = filter_asr_segments(
+            [{"text": "ダンダダンダンダダンダンダダン", "avg_logprob": -0.35, "no_speech_prob": 0.10, "compression_ratio": 3.68}],
+            lyrics_corpus=corpus,
+        )
+        self.assertEqual(chorus_res["text"], "ダンダダンダンダダンダンダダン")
+
+        non_corpus_cr = filter_asr_segments(
+            [{"text": "らららららららららららららら", "avg_logprob": -0.35, "no_speech_prob": 0.10, "compression_ratio": 3.68}],
+            lyrics_corpus=corpus,
+        )
+        self.assertEqual(non_corpus_cr["text"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
