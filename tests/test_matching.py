@@ -27,6 +27,7 @@ from utaten_finder.lyrics.matching import (  # noqa: E402
     is_prompt_echo_hallucination,
     normalize_match_text,
     normalize_to_hiragana,
+    sanitize_prompt_line,
     score_similarity_detailed,
     strip_unconditional_hallucinations,
 )
@@ -3130,6 +3131,119 @@ class TestLagReanchorAndBeamConvergence(unittest.TestCase):
         self.assertEqual(agg["lag_reanchors"], 1)
         self.assertIn("1+0+1", eval_matching.format_comparison_table([agg]))
         self.assertIn("2 (1+0+1)", eval_matching.format_comparison_markdown([agg]))
+
+
+class TestPromptSanitizationAndStaleCutoff(unittest.TestCase):
+    def test_sanitize_prompt_line_strips_brackets_pua_and_leetspeak(self) -> None:
+        # Full-line parenthesized backing vocals keep inner text without brackets.
+        self.assertEqual(
+            sanitize_prompt_line("(子供みたいに戯れあってさ)"),
+            "子供みたいに戯れあってさ",
+        )
+        # Inline / dangling brackets and Private Use Area chars are removed cleanly.
+        inline_clean = sanitize_prompt_line("どこにいるの (ここにいるよ) 何をしているの (\ue000")
+        self.assertNotIn("(", inline_clean)
+        self.assertNotIn(")", inline_clean)
+        self.assertNotIn("\ue000", inline_clean)
+        self.assertIn("ここにいるよ", inline_clean)
+
+        # Leetspeak / Greek / ideographic-zero tokens use <rt> reading when available.
+        self.assertEqual(
+            sanitize_prompt_line("get 1〇st iπ 31", "げっとろすといんみ"),
+            "げっとろすといんみ",
+        )
+        self.assertEqual(
+            sanitize_prompt_line("i luv u 6a6y", "あいらゔゆーべいびー"),
+            "あいらゔゆーべいびー",
+        )
+
+        # Without reading fallback, unsafe tokens are stripped while preserving clean words.
+        self.assertEqual(sanitize_prompt_line("i luv u 6a6y"), "i luv u")
+        no_leet = sanitize_prompt_line("get 1〇st iπ 31")
+        self.assertNotIn("〇", no_leet)
+        self.assertNotIn("π", no_leet)
+        self.assertIn("get", no_leet)
+
+        # Valid English contractions and ordinals remain intact.
+        self.assertEqual(
+            sanitize_prompt_line("It's a 1st small world"),
+            "It's a 1st small world",
+        )
+
+    def test_upcoming_prompt_cuts_off_when_stale_or_lagging_and_recovers_on_seek(self) -> None:
+        now = [100.0]
+        eng = LyricSyncEngine(
+            emit_events=False,
+            clock=lambda: now[0],
+            prompt_stale_seconds=10.0,
+            prompt_max_ratio_lag=0.15,
+        )
+        lyrics = [
+            {
+                "index": i,
+                "original": (
+                    "(子供みたいに戯れあってさ)"
+                    if i == 1
+                    else (
+                        "get 1〇st iπ 31"
+                        if i == 2
+                        else f"歌詞ライン{i}番目のフレーズ"
+                    )
+                ),
+                "normalized": (
+                    "こどもみたいにじゃれあってさ"
+                    if i == 1
+                    else (
+                        "げっとろすといんみ"
+                        if i == 2
+                        else f"かしらいん{i}ばんめのふれーず"
+                    )
+                ),
+                "reading": (
+                    "こどもみたいにじゃれあってさ"
+                    if i == 1
+                    else ("げっとろすといんみ" if i == 2 else f"かしらいん{i}ばんめのふれーず")
+                ),
+                "ruby_html": "",
+                "stanza_break": False,
+            }
+            for i in range(20)
+        ]
+        eng.reset_with_lyrics(lyrics, track_meta={"song_id": "sp-prompt"})
+        eng.apply_manual_jump(0)
+        eng.update_playback_progress(1000, 100000, song_id="sp-prompt", is_playing=True)
+
+        # Next line is index 1 (parenthesized) -> bracketless hint.
+        self.assertEqual(eng.get_upcoming_prompt(), "子供みたいに戯れあってさ")
+        # Next line index 2 (leetspeak) -> clean reading hint after matching line 1.
+        eng.process_recognized_text("こどもみたいにじゃれあってさ")
+        self.assertEqual(eng.get_current_index(), 1)
+        self.assertEqual(eng.get_upcoming_prompt(), "げっとろすといんみ")
+
+        # Stale after elapsed >= 10s since last match -> cuts off prompt to "".
+        now[0] = 110.5
+        self.assertEqual(eng.get_upcoming_prompt(), "")
+        self.assertEqual(eng.get_asr_context()["initial_prompt"], "")
+
+        # Fresh match restores prompt, then gradual playback_ratio lag > 0.15 cuts it off.
+        now[0] = 111.0
+        eng.process_recognized_text("げっとろすといんみ")
+        self.assertEqual(eng.get_current_index(), 2)
+        eng.update_playback_progress(15000, 100000, song_id="sp-prompt", is_playing=True)
+        self.assertTrue(eng.get_upcoming_prompt())
+        # Advance clock & playback gradually (no seek triggered) until ratio lag > 0.15.
+        now[0] = 119.0
+        eng.update_playback_progress(29000, 100000, song_id="sp-prompt", is_playing=True)
+        self.assertFalse(eng._seek_reanchor_active)
+        self.assertEqual(eng.get_upcoming_prompt(), "")
+
+        # Active seek re-anchor overrides staleness/lag and supplies sanitized hint near playback ratio.
+        now[0] = 120.0
+        eng.update_playback_progress(75000, 100000, song_id="sp-prompt", is_playing=True)
+        self.assertTrue(eng._seek_reanchor_active)
+        seek_prompt = eng.get_upcoming_prompt()
+        self.assertTrue(seek_prompt)
+        self.assertNotIn("(", seek_prompt)
 
 
 if __name__ == "__main__":
