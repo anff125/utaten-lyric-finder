@@ -3412,16 +3412,29 @@ class LyricSyncEngine:
                         continue
 
                     in_recovery = end_line > max_p1_line
+                    is_immediate_next = (
+                        end_line <= first_target_line
+                        and end_line <= max(0, self._current_index + 1)
+                    )
                     eff_req_sim = (
                         max(recovery_threshold, 0.80)
                         if in_recovery
                         else self._beam_min_sim
                     )
+                    exact_short_req = (
+                        0.85
+                        if (
+                            is_immediate_next
+                            and not seek_active
+                            and 3 <= line_len <= self._short_line_max_len
+                        )
+                        else 0.95
+                    )
                     is_exact_short = (
                         line_len <= self._short_line_max_len
                         and g_s == line_starts[end_line]
                         and g_e == line_ends[end_line]
-                        and peak.local_sim >= 0.95
+                        and peak.local_sim >= exact_short_req
                     )
 
                     allowed = True
@@ -3429,13 +3442,28 @@ class LyricSyncEngine:
                         if matched_r_len < 4 and not is_exact_short:
                             allowed = False
                         elif line_len <= self._short_line_max_len:
-                            eff_req_sim = max(
-                                eff_req_sim,
-                                0.99 if line_len <= 2 else 0.90,
-                            )
-                            if line_len <= 2 and len(q_text) > line_len + 2:
-                                allowed = False
-                            elif (
+                            if line_len <= 2:
+                                eff_req_sim = max(eff_req_sim, 0.99)
+                                allow_head_immediate_2 = (
+                                    is_immediate_next
+                                    and not seek_active
+                                    and is_exact_short
+                                    and peak.q_start <= 2
+                                    and len(q_text) <= 8
+                                )
+                                if (
+                                    len(q_text) > line_len + 2
+                                    and not allow_head_immediate_2
+                                ):
+                                    allowed = False
+                            else:
+                                eff_req_sim = max(
+                                    eff_req_sim,
+                                    0.85
+                                    if (is_immediate_next and not seek_active)
+                                    else 0.90,
+                                )
+                            if (
                                 not seek_active
                                 and end_line > first_target_line
                                 and (len(q_text) - peak.q_end > 2)
@@ -3469,10 +3497,6 @@ class LyricSyncEngine:
                         end_line, full_text[g_s:g_e]
                     )
                     cand_ratio = timeline.char_ratio(0.5 * (g_s + g_e))
-                    is_immediate_next = (
-                        end_line <= first_target_line
-                        and end_line <= max(0, self._current_index + 1)
-                    )
                     prior_factor = self._compute_position_prior_locked(
                         end_line,
                         playback_ratio,
@@ -3684,15 +3708,37 @@ class LyricSyncEngine:
 
             if eff_end_line > self._current_index:
                 end_prog = timeline.line_progress(eff_end_line, g_e)
-                if (
-                    start_line > self._current_index
-                    and start_line < eff_end_line
-                    and end_prog < 0.35
-                ):
+                should_emit_start_first = False
+                if start_line > self._current_index and start_line < eff_end_line:
+                    start_line_len = timeline.line_length(start_line)
+                    start_matched = max(
+                        0, line_ends[start_line] - max(g_s, line_starts[start_line])
+                    )
+                    start_cov = (
+                        (start_matched / start_line_len)
+                        if start_line_len > 0
+                        else 0.0
+                    )
+                    should_emit_start_first = (end_prog < 0.35) or (
+                        not seek_active
+                        and not in_recovery
+                        and self._retain_tail
+                        and (eff_end_line - start_line) <= 3
+                        and (
+                            (start_matched >= 4 and start_cov >= 0.50)
+                            or (
+                                0 < start_line_len <= 5
+                                and start_matched >= start_line_len
+                            )
+                        )
+                    )
+                if should_emit_start_first:
                     emit_line = start_line
-                    spill = g_e - line_starts[eff_end_line]
-                    src_consume = max(qs, qe - spill)
                     win_ge = line_ends[start_line]
+                    tail_ref = max(0, g_e - line_ends[start_line])
+                    total_ref = max(1, g_e - g_s)
+                    tail_q = int(round((qe - qs) * (tail_ref / total_ref)))
+                    src_consume = max(qs, min(qe, qe - tail_q))
                     self._beam[0] = _BeamHypothesis(
                         pos=win_ge,
                         score=nh.score,
