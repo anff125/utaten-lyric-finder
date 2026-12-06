@@ -2817,5 +2817,320 @@ class TestMatcherStabilityOvershootAndBeamPruning(unittest.TestCase):
         self.assertAlmostEqual(legacy_cfg["beam_echo_weight"], 0.45)
 
 
+class TestLagReanchorAndBeamConvergence(unittest.TestCase):
+    @staticmethod
+    def _build_song(n_lines: int = 24) -> list[dict]:
+        stems = [
+            "あさひがのぼるさかみちで",
+            "かぜになびくしろいはたを",
+            "とおいそらにえがいたゆめ",
+            "なつのあめがとおりすぎる",
+            "あおいそらのしたでわらう",
+            "しろいくもがおいかけてく",
+            "よるのまちにあかりともる",
+            "ほしのかずをかぞえながら",
+            "きみのこえがきこえてくる",
+            "ながいみちをあるきつづけ",
+            "ふるいしゃしんめくりながら",
+            "あたらしいうたをうたうよ",
+            "みどりのかぜふきぬけてく",
+            "うみのむこうにひかりさす",
+            "ちいさなてをつなぎとめて",
+            "あしたのゆめかたりあおう",
+            "なみのおとがひびきわたる",
+            "ゆうやけぞらあかくそまる",
+            "とおいまちのあかりみえる",
+            "ふゆのよるにゆきがまうよ",
+            "しろいいきをそらにはいて",
+            "はるのあしおときこえてる",
+            "はなびらがまいおちてくる",
+            "ぼくらはずっとすすんでく",
+        ]
+        # Make lines 2 and 22 share chorus text for repeated-chorus rejection test
+        lines: list[dict] = []
+        for idx in range(n_lines):
+            if idx in (2, 22):
+                txt = "さびのふれーずくりかえすよる"
+            else:
+                txt = stems[idx % len(stems)]
+            lines.append(_line(idx, txt))
+        return lines
+
+    def test_beam_phase3_lag_reanchor_recovers_and_continues_sequentially(self) -> None:
+        lyrics = self._build_song(24)
+        clock = _FakeClock(0.0)
+        eng = LyricSyncEngine(
+            clock=clock,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=False,
+            fuzzy_lookahead_lines=4,
+            recovery_lookahead_lines=8,
+            lag_reanchor_enabled=True,
+            lag_reanchor_stall_seconds=10.0,
+            lag_reanchor_min_ratio_lag=0.15,
+        )
+        eng.reset_with_lyrics(lyrics)
+
+        clock.now = 5.0
+        eng.update_playback_progress(5000, 120000, song_id="lag-beam", is_playing=True)
+        m0, _ = eng.evaluate_recognized_text(lyrics[0]["original"])
+        self.assertIsNotNone(m0)
+        assert m0 is not None
+        self.assertEqual(m0["matched_index"], 0)
+
+        # Stall > 10s while playback moves to ~80% (~L19, well past L0 + recovery_lookahead=8)
+        clock.now = 96.0
+        eng.update_playback_progress(96000, 120000, song_id="lag-beam", is_playing=True)
+        m_re, tr_re = eng.evaluate_recognized_text(lyrics[19]["original"])
+        self.assertIsNotNone(m_re)
+        assert m_re is not None
+        self.assertEqual(m_re["matched_index"], 19)
+        self.assertTrue(m_re["lag_reanchored"])
+        self.assertEqual(tr_re["decision"], "matched_phase3_reanchor")
+        self.assertTrue(tr_re["lag_reanchored"])
+        self.assertIsNotNone(tr_re["phase3_range"])
+
+        # Beam was reset to L19 so subsequent L20 advances normally via Phase 1
+        clock.now = 100.0
+        eng.update_playback_progress(100000, 120000, song_id="lag-beam", is_playing=True)
+        m_next, tr_next = eng.evaluate_recognized_text(lyrics[20]["original"])
+        self.assertIsNotNone(m_next)
+        assert m_next is not None
+        self.assertEqual(m_next["matched_index"], 20)
+        self.assertEqual(tr_next["decision"], "matched_phase1")
+        self.assertFalse(tr_next["lag_reanchored"])
+
+    def test_line_mode_phase3_lag_reanchor_recovers_after_stall(self) -> None:
+        lyrics = self._build_song(24)
+        clock = _FakeClock(0.0)
+        eng = LyricSyncEngine(
+            clock=clock,
+            emit_events=False,
+            alignment_mode="line",
+            phonological_norm=False,
+            fuzzy_lookahead_lines=4,
+            recovery_lookahead_lines=8,
+            lag_reanchor_enabled=True,
+            lag_reanchor_stall_seconds=10.0,
+        )
+        eng.reset_with_lyrics(lyrics)
+
+        clock.now = 5.0
+        eng.update_playback_progress(5000, 120000, song_id="lag-line", is_playing=True)
+        m0 = eng.process_recognized_text(lyrics[0]["original"])
+        self.assertIsNotNone(m0)
+
+        clock.now = 96.0
+        eng.update_playback_progress(96000, 120000, song_id="lag-line", is_playing=True)
+        m_re, tr_re = eng.evaluate_recognized_text(lyrics[19]["original"])
+        self.assertIsNotNone(m_re)
+        assert m_re is not None
+        self.assertEqual(m_re["matched_index"], 19)
+        self.assertTrue(m_re["lag_reanchored"])
+        self.assertEqual(tr_re["decision"], "matched_phase3_reanchor")
+
+    def test_phase3_rejects_short_noise_and_distant_repeated_chorus(self) -> None:
+        lyrics = self._build_song(24)
+        clock = _FakeClock(0.0)
+        eng = LyricSyncEngine(
+            clock=clock,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=False,
+            fuzzy_lookahead_lines=4,
+            recovery_lookahead_lines=8,
+            lag_reanchor_enabled=True,
+            lag_reanchor_stall_seconds=10.0,
+            lag_reanchor_min_chars=6,
+            lag_reanchor_window_radius=0.25,
+        )
+        eng.reset_with_lyrics(lyrics)
+
+        clock.now = 5.0
+        eng.update_playback_progress(5000, 120000, song_id="lag-guard", is_playing=True)
+        self.assertIsNotNone(eng.process_recognized_text(lyrics[0]["original"]))
+
+        # Short (<6 chars) snippet inside L19 must be rejected even when stalled at 80%
+        clock.now = 96.0
+        eng.update_playback_progress(96000, 120000, song_id="lag-guard", is_playing=True)
+        m_short, tr_short = eng.evaluate_recognized_text("ゆきが")
+        self.assertIsNone(m_short)
+        self.assertEqual(tr_short["decision"], "no_match")
+
+        # Repeated chorus (L22) far from playback_ratio=0.45 (~L10) is penalized by bidirectional prior
+        eng_wide = LyricSyncEngine(
+            clock=clock,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=False,
+            fuzzy_lookahead_lines=4,
+            recovery_lookahead_lines=8,
+            lag_reanchor_enabled=True,
+            lag_reanchor_stall_seconds=10.0,
+            lag_reanchor_window_radius=0.55,
+            position_prior_enabled=True,
+            position_prior_weight=0.45,
+        )
+        eng_wide.reset_with_lyrics(lyrics)
+        eng_wide.apply_manual_jump(3)
+        clock.now = 105.0
+        eng_wide.update_playback_progress(20000, 120000, song_id="lag-chorus", is_playing=True)
+        self.assertIsNotNone(eng_wide.process_recognized_text(lyrics[4]["original"]))
+
+        clock.now = 154.0
+        eng_wide.update_playback_progress(54000, 120000, song_id="lag-chorus", is_playing=True)
+        # L22 is at ratio ~0.94 while playback_ratio=0.45 -> bidirectional prior penalizes repeated L22 below 0.82
+        m_chorus, tr_chorus = eng_wide.evaluate_recognized_text(lyrics[22]["original"])
+        self.assertIsNone(m_chorus)
+        self.assertEqual(tr_chorus["decision"], "no_match")
+        self.assertIsNotNone(tr_chorus["phase3_range"])
+
+    def test_no_playback_mode_progressive_escape_respects_stall_threshold(self) -> None:
+        lyrics = self._build_song(24)
+        clock = _FakeClock(0.0)
+        eng = LyricSyncEngine(
+            clock=clock,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=False,
+            fuzzy_lookahead_lines=4,
+            recovery_lookahead_lines=8,
+            lag_reanchor_enabled=True,
+            lag_reanchor_no_playback_stall_seconds=18.0,
+            lag_reanchor_no_playback_max_extra_lines=24,
+        )
+        eng.reset_with_lyrics(lyrics)
+
+        clock.now = 2.0
+        self.assertIsNotNone(eng.process_recognized_text(lyrics[0]["original"]))
+
+        # Before 18s (e.g. t=16s -> elapsed=14s): L12 is outside recovery_lookahead=8 and Phase 3 must stay closed
+        clock.now = 16.0
+        m_early, tr_early = eng.evaluate_recognized_text(lyrics[12]["original"])
+        self.assertIsNone(m_early)
+        self.assertIsNone(tr_early["phase3_range"])
+
+        # Clear buffer and advance past 18s (t=24s -> elapsed=22s -> extra_lines >= 6 -> reaches L14)
+        eng._agent.reset()
+        clock.now = 24.0
+        m_esc, tr_esc = eng.evaluate_recognized_text(lyrics[12]["original"])
+        self.assertIsNotNone(m_esc)
+        assert m_esc is not None
+        self.assertEqual(m_esc["matched_index"], 12)
+        self.assertEqual(tr_esc["decision"], "matched_phase3_reanchor")
+        self.assertTrue(m_esc["lag_reanchored"])
+
+    def test_secondary_beam_hypothesis_cannot_drift_past_recovery_lookahead(self) -> None:
+        lyrics = self._build_song(24)
+        clock = _FakeClock(0.0)
+        eng = LyricSyncEngine(
+            clock=clock,
+            emit_events=False,
+            alignment_mode="beam",
+            phonological_norm=False,
+            fuzzy_lookahead_lines=3,
+            recovery_lookahead_lines=8,
+            lag_reanchor_enabled=False,
+            beam_echo_weight=0.20,
+            beam_width=4,
+        )
+        eng.reset_with_lyrics(lyrics)
+        tl = eng._timeline
+
+        # Seed primary hypothesis at L0 (high score so secondary doesn't win yet) and a secondary hypothesis near L8
+        eng._current_index = 0
+        eng._last_success_at = 2.0
+        eng._beam = [
+            _BeamHypothesis(pos=tl.line_ends[0], score=100.0, last_adv_time=2.0, last_line=0),
+            _BeamHypothesis(pos=tl.line_ends[8], score=5.0, last_adv_time=2.0, last_line=8),
+        ]
+
+        # Even after 20 seconds, global_max_target = 0 + 8 = 8, so secondary hypothesis at L8 cannot expand to L12
+        clock.now = 22.0
+        mp, tr = eng.evaluate_recognized_text(lyrics[12]["original"])
+        self.assertIsNone(mp)
+        self.assertEqual(tr["decision"], "no_match")
+        self.assertTrue(all(h.last_line <= 8 for h in eng._beam))
+
+    def test_eval_matching_cli_lag_reanchor_params_and_p3_aggregation(self) -> None:
+        eng = LyricSyncEngine(emit_events=False)
+        cfg = eng.get_matcher_config()
+        self.assertTrue(cfg["lag_reanchor_enabled"])
+        self.assertAlmostEqual(cfg["lag_reanchor_stall_seconds"], 10.0)
+        self.assertAlmostEqual(cfg["lag_reanchor_min_ratio_lag"], 0.15)
+        self.assertAlmostEqual(cfg["lag_reanchor_window_radius"], 0.25)
+        self.assertAlmostEqual(cfg["lag_reanchor_min_sim"], 0.82)
+        self.assertEqual(cfg["lag_reanchor_min_chars"], 6)
+        self.assertAlmostEqual(cfg["lag_reanchor_no_playback_stall_seconds"], 18.0)
+
+        spec = eval_matching.parse_strategy_spec(
+            "beam_pos_prior:lag_reanchor=false,lag_stall_sec=12.5,"
+            "lag_min_ratio=0.20,lag_radius=0.30,lag_min_sim=0.85,"
+            "lag_min_chars=7,lag_no_pb_sec=20.0"
+        )
+        self.assertFalse(spec.params["lag_reanchor_enabled"])
+        self.assertAlmostEqual(spec.params["lag_reanchor_stall_seconds"], 12.5)
+        self.assertAlmostEqual(spec.params["lag_reanchor_min_ratio_lag"], 0.20)
+        self.assertAlmostEqual(spec.params["lag_reanchor_window_radius"], 0.30)
+        self.assertAlmostEqual(spec.params["lag_reanchor_min_sim"], 0.85)
+        self.assertEqual(spec.params["lag_reanchor_min_chars"], 7)
+        self.assertAlmostEqual(
+            spec.params["lag_reanchor_no_playback_stall_seconds"], 20.0
+        )
+
+        # Replay a synthetic trace containing a Phase 3 lag re-anchor step and verify aggregation & tables
+        lyrics = self._build_song(24)
+        trace_data = {
+            "path": "synthetic_p3.jsonl",
+            "session_start": {
+                "track": {"artist": "Test", "title": "LagSong"},
+                "lyrics": lyrics,
+                "asr_config": {"step_seconds": 1.5},
+                "matcher_config": {},
+            },
+            "events": [
+                {
+                    "type": "asr_step",
+                    "seq": 1,
+                    "elapsed_sec": 2.0,
+                    "playback": {
+                        "spotify_progress_ms": 2000,
+                        "estimated_progress_ms": 2000,
+                        "duration_ms": 120000,
+                        "is_playing": True,
+                    },
+                    "asr": {"text": lyrics[0]["original"]},
+                },
+                {
+                    "type": "asr_step",
+                    "seq": 2,
+                    "elapsed_sec": 96.0,
+                    "playback": {
+                        "spotify_progress_ms": 96000,
+                        "estimated_progress_ms": 96000,
+                        "duration_ms": 120000,
+                        "is_playing": True,
+                    },
+                    "asr": {"text": lyrics[19]["original"]},
+                },
+            ],
+        }
+        run = eval_matching.replay_trace(
+            trace_data, eval_matching.parse_strategy_spec("beam_pos_prior")
+        )
+        self.assertEqual(run["summary"]["matches_p1"], 1)
+        self.assertEqual(run["summary"]["matches_p2"], 0)
+        self.assertEqual(run["summary"]["matches_p3"], 1)
+        self.assertEqual(run["summary"]["lag_reanchors"], 1)
+        self.assertEqual(run["summary"]["total_matches"], 2)
+
+        agg = eval_matching.aggregate_summaries([run], "beam_pos_prior", "eval")
+        self.assertEqual(agg["matches_p3"], 1)
+        self.assertEqual(agg["lag_reanchors"], 1)
+        self.assertIn("1+0+1", eval_matching.format_comparison_table([agg]))
+        self.assertIn("2 (1+0+1)", eval_matching.format_comparison_markdown([agg]))
+
+
 if __name__ == "__main__":
     unittest.main()
