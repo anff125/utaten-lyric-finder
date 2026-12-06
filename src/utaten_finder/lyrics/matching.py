@@ -1025,6 +1025,7 @@ class LyricSyncEngine:
         self._lock = threading.Lock()
         self._lyrics: list[dict[str, Any]] = []
         self._match_keys: list[str] = []
+        self._alt_match_keys: list[str] = []
         self._timeline = ContinuousLyricsTimeline([])
         self._current_index = -1
         self._pending_scroll_targets: list[int] = []
@@ -1963,6 +1964,29 @@ class LyricSyncEngine:
                 )
                 for line in self._lyrics
             ]
+            self._alt_match_keys = []
+            for line, primary_key in zip(self._lyrics, self._match_keys):
+                orig_raw = str(line.get("original") or "").strip()
+                alt_norm = str(line.get("alt_normalized") or "").strip()
+                if not alt_norm and orig_raw:
+                    orig_hira = normalize_to_hiragana(orig_raw)
+                    alt_norm = normalize_match_text(orig_hira) if orig_hira else ""
+                    alt_raw_for_key = orig_raw or orig_hira
+                else:
+                    alt_raw_for_key = orig_raw
+                alt_key = (
+                    self._to_match_key(alt_norm, raw_text=alt_raw_for_key)
+                    if alt_norm
+                    else ""
+                )
+                if (
+                    len(alt_key) >= 4
+                    and alt_key != primary_key
+                    and (fuzz.ratio(alt_key, primary_key) / 100.0) < 0.88
+                ):
+                    self._alt_match_keys.append(alt_key)
+                else:
+                    self._alt_match_keys.append("")
             self._timeline = ContinuousLyricsTimeline(self._match_keys)
             self._repeated_line_flags = self._build_repeated_line_flags(
                 self._match_keys
@@ -1983,14 +2007,16 @@ class LyricSyncEngine:
             self._beam_buffer_at = None
 
             corpus_parts: list[str] = []
-            for line in self._lyrics:
-                for key in ("original", "normalized", "reading"):
+            for line, alt_key in zip(self._lyrics, self._alt_match_keys):
+                for key in ("original", "normalized", "reading", "alt_normalized"):
                     val = str(line.get(key) or "").strip()
                     if val:
                         corpus_parts.append(val.lower())
                         norm_val = normalize_match_text(val)
                         if norm_val:
                             corpus_parts.append(norm_val)
+                if alt_key:
+                    corpus_parts.append(alt_key)
             self._lyrics_corpus = "\n".join(corpus_parts)
 
             if self._lyrics and track_meta:
@@ -2434,6 +2460,52 @@ class LyricSyncEngine:
             )
         return calculate_ratio_similarity_normalized(buffer_text, target_key)
 
+    def _score_line_with_alt_detailed(
+        self,
+        buffer_text: str,
+        idx: int,
+        *,
+        min_coverage_ratio: float | None = None,
+    ) -> dict[str, Any]:
+        primary_key = self._match_keys[idx]
+        primary_details = self._score_line_detailed(
+            buffer_text, primary_key, min_coverage_ratio=min_coverage_ratio
+        )
+        alt_key = (
+            self._alt_match_keys[idx]
+            if 0 <= idx < len(self._alt_match_keys)
+            else ""
+        )
+        if not alt_key:
+            return primary_details
+        alt_details = self._score_line_detailed(
+            buffer_text, alt_key, min_coverage_ratio=min_coverage_ratio
+        )
+        if float(alt_details["final_score"]) <= float(primary_details["final_score"]):
+            return primary_details
+        p_len = len(primary_key)
+        a_len = max(1, len(alt_key))
+        mapped = dict(alt_details)
+        mapped["dest_start"] = max(
+            0, min(p_len, int(round(int(alt_details["dest_start"]) * p_len / a_len)))
+        )
+        mapped["dest_end"] = max(
+            mapped["dest_start"],
+            min(p_len, int(round(int(alt_details["dest_end"]) * p_len / a_len))),
+        )
+        return mapped
+
+    def _score_line_ratio_with_alt(self, buffer_text: str, idx: int) -> float:
+        score = self._score_line_ratio(buffer_text, self._match_keys[idx])
+        alt_key = (
+            self._alt_match_keys[idx]
+            if 0 <= idx < len(self._alt_match_keys)
+            else ""
+        )
+        if alt_key:
+            score = max(score, self._score_line_ratio(buffer_text, alt_key))
+        return score
+
     def _score_adjacent_pairs_locked(
         self,
         start_index: int,
@@ -2834,7 +2906,7 @@ class LyricSyncEngine:
 
         for idx in range(start_index, end_index_phase1 + 1):
             target_key = self._match_keys[idx]
-            details = self._score_line_detailed(buffer_after_trim, target_key)
+            details = self._score_line_with_alt_detailed(buffer_after_trim, idx)
             raw_score = float(details["final_score"])
             is_repeated = self._is_repeated_candidate_locked(idx, target_key)
             is_imm = not seek_active and idx == start_index
@@ -2943,8 +3015,8 @@ class LyricSyncEngine:
                 phase2_range = [start_index_phase2, end_index_phase2]
                 for idx in range(start_index_phase2, end_index_phase2 + 1):
                     target_key = self._match_keys[idx]
-                    raw_score = self._score_line_ratio(
-                        buffer_after_trim, target_key
+                    raw_score = self._score_line_ratio_with_alt(
+                        buffer_after_trim, idx
                     )
                     is_repeated = self._is_repeated_candidate_locked(
                         idx, target_key
@@ -3387,15 +3459,62 @@ class LyricSyncEngine:
                     min_raw_score=min_raw_score,
                     top_k=peaks_top_k,
                 )
+                peak_entries: list[tuple[Any, int, int, int, int]] = []
                 for peak in peaks:
                     g_s = win_start + peak.ref_start
                     g_e = win_start + peak.ref_end
                     if g_e <= g_s:
                         continue
+                    peak_entries.append(
+                        (peak, g_s, g_e, char_to_line[g_s], char_to_line[g_e - 1])
+                    )
+                for li in range(first_target_line, max_target_line + 1):
+                    alt_key = (
+                        self._alt_match_keys[li]
+                        if 0 <= li < len(self._alt_match_keys)
+                        else ""
+                    )
+                    if not alt_key:
+                        continue
+                    alt_peaks = smith_waterman_local_peaks(
+                        q_text,
+                        alt_key,
+                        dakuten_score=self._beam_dakuten_score,
+                        min_raw_score=min_raw_score,
+                        top_k=1,
+                    )
+                    l_s = line_starts[li]
+                    l_e = line_ends[li]
+                    p_len = max(1, l_e - l_s)
+                    a_len = max(1, len(alt_key))
+                    for alt_peak in alt_peaks:
+                        if alt_peak.ref_end <= alt_peak.ref_start:
+                            continue
+                        g_s = (
+                            l_s
+                            if alt_peak.ref_start == 0
+                            else min(
+                                l_e - 1,
+                                l_s + int(round(alt_peak.ref_start * p_len / a_len)),
+                            )
+                        )
+                        g_e = (
+                            l_e
+                            if alt_peak.ref_end >= a_len
+                            else max(
+                                g_s + 1,
+                                min(
+                                    l_e,
+                                    l_s + int(round(alt_peak.ref_end * p_len / a_len)),
+                                ),
+                            )
+                        )
+                        if g_e > g_s:
+                            peak_entries.append((alt_peak, g_s, g_e, li, li))
+
+                for peak, g_s, g_e, start_line, end_line in peak_entries:
                     matched_r_len = g_e - g_s
                     matched_q_len = peak.q_end - peak.q_start
-                    end_line = char_to_line[g_e - 1]
-                    start_line = char_to_line[g_s]
                     line_len = timeline.line_length(end_line)
 
                     if not is_fresh_q:

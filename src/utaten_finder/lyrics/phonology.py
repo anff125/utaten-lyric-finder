@@ -8,7 +8,7 @@ from rapidfuzz import fuzz
 
 _EXTRA_PUNCT_RE = re.compile(r"[・･（）()\[\]【】\"'“”‘’♪♫☆★○◯]")
 _SMALL_VOWEL_MAP = str.maketrans("ぁぃぅぇぉ", "あいうえお")
-_HOMOPHONE_MAP = str.maketrans("をぢづゐゑ", "おじずいえ")
+_HOMOPHONE_MAP = str.maketrans("をぢづゐゑゔ", "おじずいえぶ")
 _PARTICLE_MAP = str.maketrans("はへ", "わえ")
 _FULLWIDTH_DIGITS_MAP = str.maketrans("０１２３４５６７８９", "0123456789")
 _FULLWIDTH_ASCII_LOWER_MAP = str.maketrans(
@@ -94,7 +94,7 @@ _COUNTER_7_JI_RE = re.compile(r"(?<!\d)7(?:時|じ)")
 _COUNTER_9_JI_RE = re.compile(r"(?<!\d)9(?:時|じ)")
 _COUNTER_1_KAI_RE = re.compile(r"(?<!\d)1(?:回|かい)")
 _COUNTER_1_KAGETSU_RE = re.compile(r"(?<!\d)1(?:ヶ月|か月|ヵ月|ケ月|かげつ)")
-_DIGIT_RUN_RE = re.compile(r"[0-9]+")
+_DIGIT_RUN_RE = re.compile(r"(?<![A-Za-z])[0-9]+(?![A-Za-z])")
 
 
 def _read_under_10000(value: int) -> str:
@@ -225,7 +225,9 @@ _EN_LEXICON: dict[str, str] = {
     "cold": "こーるど",
     "come": "かむ",
     "could": "くっど",
+    "cos": "かーず",
     "crazy": "くれいじー",
+    "cuz": "かーず",
     "cry": "くらい",
     "dance": "だんす",
     "dancing": "だんしんぐ",
@@ -241,6 +243,7 @@ _EN_LEXICON: dict[str, str] = {
     "down": "だうん",
     "dracula": "どらきゅら",
     "dream": "どりーむ",
+    "em": "えむ",
     "end": "えんど",
     "even": "いーぶん",
     "ever": "えばー",
@@ -258,6 +261,7 @@ _EN_LEXICON: dict[str, str] = {
     "fast": "ふぁすと",
     "feel": "ふぃーる",
     "feeling": "ふぃーりんぐ",
+    "feels": "ふぃーるず",
     "find": "ふぁいんど",
     "fine": "ふぁいん",
     "fire": "ふぁいあ",
@@ -289,6 +293,7 @@ _EN_LEXICON: dict[str, str] = {
     "hate": "へいと",
     "have": "はぶ",
     "he": "ひー",
+    "he'll": "ひーる",
     "heart": "はーと",
     "hello": "はろー",
     "here": "ひあ",
@@ -301,8 +306,10 @@ _EN_LEXICON: dict[str, str] = {
     "how": "はう",
     "huh": "はっ",
     "i": "あい",
+    "i'd": "あいど",
     "i'll": "あいる",
     "i'm": "あいむ",
+    "i've": "あいぶ",
     "ill": "あいる",
     "im": "あいむ",
     "in": "いん",
@@ -310,6 +317,7 @@ _EN_LEXICON: dict[str, str] = {
     "intro": "いんとろ",
     "is": "いず",
     "it": "いっと",
+    "it'll": "いとる",
     "it's": "いっつ",
     "its": "いっつ",
     "just": "じゃすと",
@@ -330,6 +338,7 @@ _EN_LEXICON: dict[str, str] = {
     "look": "るっく",
     "lost": "ろすと",
     "love": "らぶ",
+    "luv": "らぶ",
     "lyrical": "りりかる",
     "make": "めいく",
     "man": "まん",
@@ -380,12 +389,14 @@ _EN_LEXICON: dict[str, str] = {
     "red": "れっど",
     "remember": "りめんばー",
     "right": "らいと",
+    "r": "あー",
     "run": "らん",
     "sad": "さっど",
     "said": "せっど",
     "say": "せい",
     "see": "しー",
     "she": "しー",
+    "she'll": "しーる",
     "shining": "しゃいにんぐ",
     "shit": "しっと",
     "should": "しゅっど",
@@ -407,6 +418,8 @@ _EN_LEXICON: dict[str, str] = {
     "sorry": "そーりー",
     "sorrow": "そろー",
     "sorrows": "そろーず",
+    "special": "すぺしゃる",
+    "specialz": "すぺしゃるず",
     "star": "すたー",
     "stars": "すたーず",
     "start": "すたーと",
@@ -428,6 +441,8 @@ _EN_LEXICON: dict[str, str] = {
     "the": "ざ",
     "there": "ぜあ",
     "they": "ぜい",
+    "they'll": "ぜいる",
+    "they've": "ぜいぶ",
     "thing": "しんぐ",
     "think": "しんく",
     "this": "でぃす",
@@ -444,6 +459,7 @@ _EN_LEXICON: dict[str, str] = {
     "try": "とらい",
     "turn": "たーん",
     "two": "とぅー",
+    "u": "ゆー",
     "under": "あんだー",
     "until": "あんてぃる",
     "up": "あっぷ",
@@ -456,13 +472,16 @@ _EN_LEXICON: dict[str, str] = {
     "warning": "うぉーにんぐ",
     "way": "うぇい",
     "we": "うぃー",
+    "we'll": "うぃーる",
     "we're": "うぃあ",
+    "we've": "うぃーぶ",
     "were": "うぃあ",
     "what": "ほわっと",
     "what's": "ほわっつ",
     "whats": "ほわっつ",
     "when": "ほえん",
     "where": "ほえあ",
+    "where'll": "うぇある",
     "white": "ほわいと",
     "who": "ふー",
     "why": "ほわい",
@@ -478,7 +497,9 @@ _EN_LEXICON: dict[str, str] = {
     "yeah": "いえー",
     "yes": "いえす",
     "you": "ゆー",
+    "you'd": "ゆーど",
     "you're": "ゆあ",
+    "you've": "ゆーぶ",
     "your": "ゆあ",
     "youre": "ゆあ",
     "yourself": "ゆあせるふ",
@@ -770,6 +791,95 @@ def _en_grapheme_to_hiragana(token: str) -> str:
     return "".join(out)
 
 
+_EN_ALNUM_MAP: dict[str, str] = {
+    "co2": "しーおーつー",
+    "mp3": "えむぴーすりー",
+    "2d": "つーでぃー",
+    "3d": "すりーでぃー",
+    "6a6y": "べいびー",
+}
+_EN_ALNUM_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in _EN_ALNUM_MAP) + r")\b",
+    re.IGNORECASE,
+)
+_HYPHEN_VOCAL_RE = re.compile(r"(?i)\b([a-z]{2})-(\1{2,})\b")
+
+
+def _lookup_inflected_lexicon(token: str) -> str | None:
+    if not token or len(token) < 4:
+        return None
+    for suffix, kana_suffix in (
+        ("'ll", "る"),
+        ("'ve", "ぶ"),
+        ("'d", "ど"),
+    ):
+        if token.endswith(suffix):
+            stem = token[: -len(suffix)]
+            base = _EN_LEXICON.get(stem)
+            if base is not None:
+                return f"{base}{kana_suffix}"
+
+    if token.endswith("'s"):
+        stem = token[:-2]
+        base = _EN_LEXICON.get(stem)
+        if base is not None and stem:
+            if base.endswith("と"):
+                return f"{base[:-1]}つ"
+            if stem[-1] in "pkf":
+                return f"{base}す"
+            return f"{base}ず"
+
+    clean = token.replace("'", "")
+    if len(clean) < 4:
+        return None
+
+    if clean.endswith("ies") and len(clean) >= 5:
+        base = _EN_LEXICON.get(clean[:-3] + "y")
+        if base is not None:
+            return f"{base}ず"
+
+    if clean.endswith("es"):
+        for stem in (clean[:-2], clean[:-1]):
+            base = _EN_LEXICON.get(stem)
+            if base is not None:
+                return f"{base}ず"
+
+    if clean.endswith("s") and not clean.endswith("ss"):
+        stem = clean[:-1]
+        base = _EN_LEXICON.get(stem)
+        if base is not None and stem:
+            if base.endswith("と"):
+                return f"{base[:-1]}つ"
+            if base.endswith("ど"):
+                return f"{base[:-1]}ず"
+            if stem[-1] in "pkf":
+                return f"{base}す"
+            return f"{base}ず"
+
+    if clean.endswith("ing") and len(clean) >= 5:
+        cand_stems = [clean[:-3], clean[:-3] + "e"]
+        if len(clean) >= 6 and clean[-4] == clean[-5]:
+            cand_stems.append(clean[:-4])
+        for stem in cand_stems:
+            base = _EN_LEXICON.get(stem)
+            if base is not None:
+                return f"{base}いんぐ"
+
+    if clean.endswith("ed"):
+        cand_stems = [clean[:-2], clean[:-1]]
+        if clean.endswith("ied") and len(clean) >= 5:
+            cand_stems.append(clean[:-3] + "y")
+        if len(clean) >= 5 and clean[-3] == clean[-4]:
+            cand_stems.append(clean[:-3])
+        for stem in cand_stems:
+            base = _EN_LEXICON.get(stem)
+            if base is not None and stem:
+                suffix = "と" if stem[-1] in "pkfs" else "ど"
+                return f"{base}{suffix}"
+
+    return None
+
+
 def _convert_latin_token_to_hiragana(token: str) -> str:
     if not token:
         return ""
@@ -783,6 +893,10 @@ def _convert_latin_token_to_hiragana(token: str) -> str:
         direct_no_apos = _EN_LEXICON.get(no_apos)
         if direct_no_apos is not None:
             return direct_no_apos
+
+    inflected = _lookup_inflected_lexicon(token)
+    if inflected is not None:
+        return inflected
 
     romaji = _romaji_to_hiragana(token)
     if romaji is not None:
@@ -800,6 +914,12 @@ def english_to_hiragana_approx(text: str) -> str:
     if not text:
         return ""
     s = text.translate(_FULLWIDTH_ASCII_LOWER_MAP).replace("’", "'")
+    s = _EN_ALNUM_RE.sub(lambda m: _EN_ALNUM_MAP[m.group(0).lower()], s)
+    s = _HYPHEN_VOCAL_RE.sub(
+        lambda m: _romaji_to_hiragana(m.group(1).lower() + m.group(2).lower())
+        or m.group(0),
+        s,
+    )
     if not _LATIN_TOKEN_RE.search(s):
         return s
     return _LATIN_TOKEN_RE.sub(

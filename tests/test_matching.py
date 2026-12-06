@@ -3362,5 +3362,99 @@ class TestMultiLineSpanSplitAndImmediateShortLines(unittest.TestCase):
         self.assertEqual(res_2["matched_index"], 1)
 
 
+class TestIssue36PhonologyAndDualMatchKey(unittest.TestCase):
+    def test_vu_homophone_inflections_and_alnum_vocalizations(self) -> None:
+        # ゔ -> ぶ normalization
+        self.assertEqual(
+            normalize_singing_phonology("あいらゔゆべいび"),
+            normalize_singing_phonology("あいらぶゆべいび"),
+        )
+        # Single letters, slang, and 6a6y -> i luv u baby
+        self.assertEqual(
+            normalize_singing_phonology(
+                english_to_hiragana_approx(normalize_japanese_numbers("i luv u 6a6y"))
+            ),
+            normalize_singing_phonology(
+                english_to_hiragana_approx("i love you baby")
+            ),
+        )
+        # Suffix inflection stemming (waits, where'll, feels, walked)
+        self.assertEqual(english_to_hiragana_approx("waits"), "うぇいつ")
+        self.assertEqual(english_to_hiragana_approx("where'll"), "うぇある")
+        self.assertEqual(english_to_hiragana_approx("feels"), "ふぃーるず")
+        self.assertEqual(english_to_hiragana_approx("walked"), "うぉーくと")
+        # Alphanumeric tokens and hyphenated repeated vocalizations
+        self.assertEqual(
+            normalize_singing_phonology(
+                normalize_match_text(
+                    english_to_hiragana_approx(normalize_japanese_numbers("Co2"))
+                )
+            ),
+            "しおつ",
+        )
+        self.assertEqual(
+            normalize_singing_phonology(english_to_hiragana_approx("DA-DADADADA")),
+            "だだだだだ",
+        )
+
+    def test_dual_match_key_matches_both_rt_reading_and_literal_pronunciation(
+        self,
+    ) -> None:
+        lyrics = [
+            {
+                "index": 0,
+                "original": "子供みたいに戯れあってさ",
+                "reading": "こどもみたいにたわむれあってさ",
+                "normalized": "こどもみたいにたわむれあってさ",
+                "alt_normalized": "こどもみたいにじゃれあってさ",
+                "ruby_html": "",
+                "stanza_break": False,
+            },
+            {
+                "index": 1,
+                "original": "愛を歌う",
+                "reading": "LOVEをうたう",
+                "normalized": "loveをうたう",
+                "alt_normalized": "あいをうたう",
+                "ruby_html": "",
+                "stanza_break": False,
+            },
+        ]
+
+        for mode in ("beam", "line"):
+            with self.subTest(mode=mode, path="rt"):
+                eng_rt = LyricSyncEngine(
+                    emit_events=False,
+                    alignment_mode=mode,
+                    position_prior_enabled=False,
+                )
+                eng_rt.reset_with_lyrics(lyrics)
+                r0 = eng_rt.process_recognized_text("子供みたいに戯れあってさ")
+                # Even if ASR hears literal 'じゃれあってさ' or <rt> 'たわむれあってさ'
+                self.assertIsNotNone(r0)
+                assert r0 is not None
+                self.assertEqual(r0["matched_index"], 0)
+                r1 = eng_rt.process_recognized_text("らぶをうたう")
+                self.assertIsNotNone(r1)
+                assert r1 is not None
+                self.assertEqual(r1["matched_index"], 1)
+
+            with self.subTest(mode=mode, path="literal"):
+                eng_lit = LyricSyncEngine(
+                    emit_events=False,
+                    alignment_mode=mode,
+                    position_prior_enabled=False,
+                )
+                eng_lit.reset_with_lyrics(lyrics)
+                r0 = eng_lit.process_recognized_text("こどもみたいにじゃれあってさ")
+                self.assertIsNotNone(r0)
+                assert r0 is not None
+                self.assertEqual(r0["matched_index"], 0)
+                r1 = eng_lit.process_recognized_text("あいをうたう")
+                self.assertIsNotNone(r1)
+                assert r1 is not None
+                self.assertEqual(r1["matched_index"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

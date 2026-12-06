@@ -469,16 +469,23 @@ def parse_utaten_lyrics(html_text: str) -> dict[str, Any]:
                 pending_stanza_break = True
             continue
 
-        lines.append(
-            {
-                "index": len(lines),
-                "original": original,
-                "reading": reading,
-                "normalized": normalized,
-                "ruby_html": ruby_html,
-                "stanza_break": bool(pending_stanza_break and lines),
-            }
+        line_entry: dict[str, Any] = {
+            "index": len(lines),
+            "original": original,
+            "reading": reading,
+            "normalized": normalized,
+            "ruby_html": ruby_html,
+            "stanza_break": bool(pending_stanza_break and lines),
+        }
+        orig_norm = (
+            normalize_match_text(_convert_text_to_hiragana(original))
+            if original
+            else ""
         )
+        if orig_norm and orig_norm != normalized:
+            line_entry["alt_normalized"] = orig_norm
+
+        lines.append(line_entry)
         pending_stanza_break = False
 
     return {
