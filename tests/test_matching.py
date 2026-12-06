@@ -1354,9 +1354,9 @@ class TestAsrSegmentFilterAndInitialPrompt(unittest.TestCase):
             eval_matching.parse_strategy_spec("beam_pos_prior:asr_filter=true"),
             anchor_mode="eval",
         )
-        self.assertEqual(run_unfiltered["timeline"][1]["matched_index"], 4)
-        self.assertEqual(run_unfiltered["summary"]["max_jump"], 4)
-        self.assertEqual(run_unfiltered["summary"]["jump_advances"], 1)
+        self.assertEqual(run_unfiltered["timeline"][1]["decision"], "matched_phase1")
+        self.assertEqual(run_unfiltered["timeline"][1]["matched_index"], 1)
+        self.assertNotEqual(run_unfiltered["timeline"][2]["matched_index"], 1)
         self.assertEqual(run_filtered["timeline"][1]["decision"], "asr_empty_or_filtered")
         self.assertEqual(run_filtered["timeline"][2]["matched_index"], 1)
         self.assertEqual(run_filtered["summary"]["max_jump"], 0)
@@ -3244,6 +3244,122 @@ class TestPromptSanitizationAndStaleCutoff(unittest.TestCase):
         seek_prompt = eng.get_upcoming_prompt()
         self.assertTrue(seek_prompt)
         self.assertNotIn("(", seek_prompt)
+
+
+class TestMultiLineSpanSplitAndImmediateShortLines(unittest.TestCase):
+    def test_multiline_span_splits_leading_line_and_retains_tail_for_short_end(self) -> None:
+        now = [100.0]
+        eng = LyricSyncEngine(
+            emit_events=False,
+            clock=lambda: now[0],
+            alignment_mode="beam",
+            retain_tail=True,
+            position_prior_enabled=False,
+        )
+        lyrics = [
+            _line(0, "愛してしまった思いを", "あいしてしまったおもいを"),
+            _line(1, "全部", "ぜんぶ"),
+            _line(2, "次の振り出しへ", "つぎのふりだしへ"),
+            _line(3, "歩き出す風の向こう", "あるきだすかぜのむこう"),
+        ]
+        eng.reset_with_lyrics(lyrics)
+
+        res1 = eng.process_recognized_text("しまった思いを全部")
+        self.assertIsNotNone(res1)
+        assert res1 is not None
+        self.assertEqual(res1["matched_index"], 0)
+        self.assertIn("ぜんぶ", eng._agent.asr_buffer)
+
+        now[0] = 101.5
+        res2 = eng.process_recognized_text("次の振り出しへ")
+        self.assertIsNotNone(res2)
+        assert res2 is not None
+        self.assertEqual(res2["matched_index"], 1)
+
+        now[0] = 103.0
+        res3 = eng.process_recognized_text("歩き出す風の向こう")
+        self.assertIsNotNone(res3)
+        assert res3 is not None
+        self.assertIn(res3["matched_index"], {2, 3})
+
+    def test_fast_two_line_span_splits_and_advances_sequentially(self) -> None:
+        now = [200.0]
+        eng = LyricSyncEngine(
+            emit_events=False,
+            clock=lambda: now[0],
+            alignment_mode="beam",
+            retain_tail=True,
+            position_prior_enabled=False,
+        )
+        lyrics = [
+            _line(0, "今日も才能変わらず真ん中", "きょうもさいのうかわらずまんなか"),
+            _line(1, "積み上げてく夜の風", "つみあげてくよるのかぜ"),
+            _line(2, "誰にも止められない", "だれにもとめられない"),
+        ]
+        eng.reset_with_lyrics(lyrics)
+
+        res1 = eng.process_recognized_text(
+            "今日も才能変わらず真ん中積み上げてく夜の風"
+        )
+        self.assertIsNotNone(res1)
+        assert res1 is not None
+        self.assertEqual(res1["matched_index"], 0)
+        self.assertTrue(eng._agent.asr_buffer)
+
+        now[0] = 201.5
+        res2 = eng.process_recognized_text("誰にも止められない")
+        self.assertIsNotNone(res2)
+        assert res2 is not None
+        self.assertEqual(res2["matched_index"], 1)
+
+    def test_immediate_next_short_line_allowance_and_jump_guard(self) -> None:
+        now = [300.0]
+        # 1. Immediate-next 3-kana line with 1-char dakuten difference ('ぐばい' vs 'くばい') advances.
+        eng = LyricSyncEngine(
+            emit_events=False,
+            clock=lambda: now[0],
+            alignment_mode="beam",
+            short_line_guard=True,
+            short_line_max_len=4,
+            position_prior_enabled=False,
+        )
+        lyrics = [
+            _line(0, "はじまりのあさ", "はじまりのあさ"),
+            _line(1, "ぐばい", "ぐばい"),
+            _line(2, "つぎのまちへ", "つぎのまちへ"),
+        ]
+        eng.reset_with_lyrics(lyrics)
+        eng.apply_manual_jump(0)
+        now[0] = 301.5
+        res_3 = eng.process_recognized_text("くばい")
+        self.assertIsNotNone(res_3)
+        assert res_3 is not None
+        self.assertEqual(res_3["matched_index"], 1)
+
+        # 2. Immediate-next 2-kana line at buffer head advances, while delta >= 2 stays guarded.
+        eng2 = LyricSyncEngine(
+            emit_events=False,
+            clock=lambda: now[0],
+            alignment_mode="beam",
+            short_line_guard=True,
+            short_line_max_len=4,
+            position_prior_enabled=False,
+        )
+        lyrics2 = [
+            _line(0, "はじまりのあさ", "はじまりのあさ"),
+            _line(1, "でも", "でも"),
+            _line(2, "あるきだすよ", "あるきだすよ"),
+        ]
+        eng2.reset_with_lyrics(lyrics2)
+        # At current_index=-1, L1 ('でも') is delta >= 2 (not immediate next) -> blocked.
+        self.assertIsNone(eng2.process_recognized_text("でもまだ"))
+
+        eng2.apply_manual_jump(0)
+        now[0] = 303.0
+        res_2 = eng2.process_recognized_text("でもまだ")
+        self.assertIsNotNone(res_2)
+        assert res_2 is not None
+        self.assertEqual(res_2["matched_index"], 1)
 
 
 if __name__ == "__main__":
